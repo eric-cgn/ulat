@@ -2,12 +2,13 @@
 
 AppleTalk services for Linux, in user space.
 
-ulat serves Macs over AppleTalk from an ordinary Linux program. It needs no AppleTalk
-support in the kernel, which Linux has removed, and no netatalk. It works on an Ethernet
-interface (EtherTalk) or over UDP (LocalTalk over UDP, as Mini vMac and LocalTalk
-bridges use). It is written in Rust and uses only the standard library.
+ulat serves Macs over AppleTalk from Linux userland, on a raw socket or UDP. It needs
+no AppleTalk support in the kernel, which Linux has removed, and no netatalk. The raw
+socket carries EtherTalk on an Ethernet interface; UDP carries LocalTalk over UDP, as
+Mini vMac and LocalTalk bridges use. It is written in Rust and uses only the standard
+library.
 
-## What it provides
+## Components
 
 | Program | What it does |
 |---|---|
@@ -15,10 +16,8 @@ bridges use). It is written in Rust and uses only the standard library.
 | `ulat-lwd` | A LaserWriter. Macs print to it, and it saves each job as a PDF and can upload it by FTP. |
 | `ulat-macipd` | A MacIP gateway. MacTCP on a LocalTalk Mac gets TCP/IP through it. |
 
-Macs from System 6 with AppleShare 2.0.2 to Mac OS 9 work with them. Each program is
-one static binary with one configuration file, and needs only the network capabilities
-it uses. A server can share an interface with an AppleTalk router, and can be limited to
-answering its own network.
+Any Macintosh with at least System 6 and AppleShare 2.0.2 should work with these
+services. The printing is compatible with the LaserWriter 5.2 and later drivers.
 
 The protocols are in the `ulat` library (AARP, DDP, NBP, ZIP, RTMP, ATP, ASP, PAP), for
 other services.
