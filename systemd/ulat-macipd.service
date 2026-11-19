@@ -1,0 +1,24 @@
+[Unit]
+Description=ulat-macipd: a MacIP gateway on AppleTalk
+Documentation=file:///usr/share/doc/ulat/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Foreground, logging to the journal; settings in /etc/ulat/macipd.conf, state in
+# /var/lib/ulat/macipd
+Type=exec
+ExecStart=/usr/local/bin/ulat-macipd -c /etc/ulat/macipd.conf
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+StateDirectory=ulat/macipd
+AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

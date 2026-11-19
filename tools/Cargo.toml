@@ -1,0 +1,24 @@
+[package]
+name = "ulat-tools"
+description = "AppleTalk daemons on ulat: a MacIP gateway, a LaserWriter and an AppleShare server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ulat = { path = "../ulat" }
+
+[[bin]]
+name = "ulat-macipd"
+path = "src/bin/ulat-macipd.rs"
+
+[[bin]]
+name = "ulat-lwd"
+path = "src/bin/ulat-lwd.rs"
+
+[[bin]]
+name = "ulat-afpd"
+path = "src/bin/ulat-afpd.rs"
+
+[lib]
+doctest = false

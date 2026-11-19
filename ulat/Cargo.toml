@@ -1,0 +1,11 @@
+[package]
+name = "ulat"
+description = "User-land AppleTalk: the AppleTalk stack for Linux, over a raw socket"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[lib]
+doctest = false
