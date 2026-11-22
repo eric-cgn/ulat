@@ -487,12 +487,21 @@ impl Session {
     }
 
     /// Read: the data, with EOF as the result if it ends before the count.
+    ///
+    /// The offset and count are signed. A negative one is a ParamErr: the Mac's AppleShare
+    /// client copies the reply into a buffer of the count's size, so data sent for a count of
+    /// -12 (the Resource Manager's, from a resource fork whose header is all zeros) overran
+    /// its buffer in the System heap.
     fn read(&mut self, srv: &mut Server, req: &[u8], max_reply: usize) -> Result<(i32, Vec<u8>), i32> {
         let r = u16_at(req, 2).ok_or(ERR_PARAM)?;
-        let (offset, count) = (u32_at(req, 4).ok_or(ERR_PARAM)? as i32, u32_at(req, 8).ok_or(ERR_PARAM)? as usize);
+        let (offset, count) = (u32_at(req, 4).ok_or(ERR_PARAM)? as i32, u32_at(req, 8).ok_or(ERR_PARAM)? as i32);
+        if offset < 0 || count < 0 {
+            return Err(ERR_PARAM);
+        }
+        let count = count as usize;
         let (mask, newline) = (req.get(12).copied().unwrap_or(0), req.get(13).copied().unwrap_or(0));
         let want = count.min(max_reply);
-        let start = offset.max(0) as u64;
+        let start = offset as u64;
         if want > 0 && srv.locked_by_other(r, start, start + want as u64) {
             return Err(ERR_LOCK);
         }

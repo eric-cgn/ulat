@@ -463,6 +463,24 @@ impl Fixture {
 }
 
 #[test]
+fn a_negative_read_count_or_offset_is_a_param_error() {
+    let mut f = writable("negative-read");
+    let sid = f.login();
+    assert_eq!(f.create_file(sid, 2, b"Icon\r"), 0);
+    let (r, rfork) = f.open(sid, b"Icon\r", true, 0x03);
+    assert_eq!(r, 0);
+    // A resource fork whose header is all zeros, as on the Air's share
+    assert_eq!(f.write_fork(sid, rfork, 0, &[0u8; 2670]).0, 0);
+    // The Resource Manager's read of its map from that header: offset 12, count -12
+    let (r, d) = f.afp(sid, &Req::new(27, 0).u16(rfork).u32(12).u32(-12i32 as u32).u16(0).0);
+    assert_eq!((r, d.len()), (afp::ERR_PARAM, 0), "no data for a negative count");
+    let (r, d) = f.afp(sid, &Req::new(27, 0).u16(rfork).u32(-1i32 as u32).u32(16).u16(0).0);
+    assert_eq!((r, d.len()), (afp::ERR_PARAM, 0), "nor for a negative offset");
+    assert_eq!(f.read_all(sid, rfork).len(), 2670, "the fork still reads");
+    assert_eq!(f.close(sid, rfork), 0);
+}
+
+#[test]
 fn a_mac_copies_a_file_with_both_forks_in_and_out() {
     let mut f = writable("copy");
     let sid = f.login();
