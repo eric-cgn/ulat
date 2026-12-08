@@ -56,6 +56,11 @@ time. Any other version of Laser Prep before 71 is answered the same way.
 Any other procset query gets "1" if ulat-lwd has that procset, and otherwise the
 default its `%%?End...` line names, as does any other query.
 
+LaserWriter 8 also asks for the values of a PPD's keywords (`%%?BeginFeatureQuery`) and
+for a few of its own (`%%?BeginQuery`). The PDF printer answers them from ulat's
+"AirPrint Color LaserWriter" PPD (`ppd/`), without a duplex unit, so Auto Setup picks that
+PPD when it's in the Mac's Printer Descriptions folder.
+
 ## Procsets
 
 ulat-lwd keeps procsets by name and version in its state folder's `procsets/`, a

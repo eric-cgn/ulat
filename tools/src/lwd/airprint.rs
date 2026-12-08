@@ -73,6 +73,12 @@ pub struct Seen {
     pub tls_only: usize,
 }
 
+/// The PDF printer's answers to the LaserWriter driver: the color PPD without a duplex unit,
+/// as a PDF keeps color and has no sides.
+pub fn pdf_answers() -> ps::Answers {
+    ps::Answers::from_ppd(COLOR_PPD, &[("DefaultAPOptionalDuplexer", "False")])
+}
+
 impl Desc {
     /// Its answers to the LaserWriter driver: the color or black-and-white PPD (Auto
     /// Setup picks the one with the same *Product), and its duplex unit.
@@ -518,6 +524,9 @@ mod tests {
         let a = d.answers();
         assert_eq!((a.get("*Product"), a.get("*ColorDevice"), a.get("*APOptionalDuplexer")),
                    (Some("\"(AirPrint LaserWriter)\""), Some("False"), Some("False")));
+        let a = pdf_answers();
+        assert_eq!((a.get("*Product"), a.get("*ColorDevice"), a.get("*APOptionalDuplexer")),
+                   (Some("\"(AirPrint Color LaserWriter)\""), Some("True"), Some("False")), "the PDF printer");
     }
 
     #[test]

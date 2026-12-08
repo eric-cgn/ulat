@@ -269,7 +269,8 @@ impl Printer {
                     net.names_of(link, from.0, from.1);
                 }
                 Out::Partial { socket, from, data } => {
-                    let answers = self.mirror_of(socket).map(|i| self.mirrors[i].desc.answers());
+                    let answers = Some(self.mirror_of(socket).map_or_else(airprint::pdf_answers,
+                                                                          |i| self.mirrors[i].desc.answers()));
                     let so_far = ps::interim(&data, &self.procsets, answers.as_ref());
                     let before = self.said.get(&socket).copied().unwrap_or(0);
                     if so_far.len() > before {
@@ -580,7 +581,7 @@ fn job(procsets: &mut ps::Procsets, jobs: &std::sync::mpsc::Sender<spool::Job>, 
        mac_name: Option<String>) -> Vec<u8> {
     let info = ps::info(&data);
     if ps::is_query(&data) {
-        let answer = ps::answer(&data, procsets, None);
+        let answer = ps::answer(&data, procsets, Some(&airprint::pdf_answers()));
         ulat::info!("query \"{}\" from {}.{}: {}", name::mac_roman(&info.title), mac.0, mac.1,
                     String::from_utf8_lossy(&answer).lines().take(3).collect::<Vec<_>>().join(" "));
         return answer;
