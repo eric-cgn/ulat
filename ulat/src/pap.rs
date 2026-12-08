@@ -148,7 +148,8 @@ impl Server {
     }
 
     /// The sockets the server answers on: the listening sockets and the connections'
-    /// pool, every one of the pool whether in use or not (a runtime takes its sockets once).
+    /// pool, every one of the pool whether in use or not. A runtime takes them when it starts
+    /// and again when the service's names change.
     pub fn sockets(&self) -> Vec<u8> {
         let mut v: Vec<u8> = (FIRST_SOCKET..=LAST_SOCKET).collect();
         v.extend(self.listening());

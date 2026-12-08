@@ -180,6 +180,7 @@ impl Runtime {
                 let names = service.names();
                 self.registered = names.clone();
                 let l = &mut self.links[i];
+                *l.port.sockets() = service.sockets();
                 l.port.names().clear();
                 for (object, typ, socket) in &names {
                     l.port.names().register(object, typ, *socket);
@@ -205,8 +206,12 @@ impl Runtime {
         Ok(())
     }
 
-    /// Register the service's names again (after they change).
+    /// Register the service's names again (after they change), and take its sockets again, as a
+    /// new name can come with a new socket.
     pub fn rename<S: Service>(&mut self, service: &S) {
+        for l in &mut self.links {
+            *l.port.sockets() = service.sockets();
+        }
         for l in self.links.iter_mut().filter(|l| l.port.ready()) {
             l.port.names().clear();
             for (object, typ, socket) in service.names() {

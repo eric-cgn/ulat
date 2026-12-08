@@ -651,6 +651,7 @@ pub fn main() {
     let jobs = spool::start(&c).unwrap_or_else(|e| daemon::fail(&e));
     let destination = c.ftp.as_ref().map(|f| format!("ftp://{}@{}:{}{}", f.user, f.host, f.port,
                                                      if f.directory.starts_with('/') { f.directory.clone() } else { format!("/{}", f.directory) }))
+        .or_else(|| c.folder.clone())
         .unwrap_or_else(|| format!("{}/outbox", c.state));
     ulat::info!("{}:{}; PDFs to {}", c.name, c.nbp_type, destination);
     let live = Arc::new(Mutex::new(Live { status: "starting".into(), ..Default::default() }));
