@@ -621,7 +621,8 @@ fn page(c: &Config, l: &Live, since: &str, destination: &str, state: &Path) -> P
     if let Some(i) = &c.mirror {
         let rows = l.mirrors.iter().map(|(n, what, st)| vec![n.clone().into(), what.clone().into(), st.clone().into()]).collect();
         let none = format!("None found on {} yet.{}", i, if l.tls_only > 0 {
-            format!(" {} take only IPP over TLS.", l.tls_only) } else { String::new() });
+            if l.tls_only == 1 { " 1 printer takes only IPP over TLS.".to_string() }
+            else { format!(" {} printers take only IPP over TLS.", l.tls_only) } } else { String::new() });
         p.table("AirPrint printers", &["Name", "Printer", "Status"], rows, &none);
     }
     let rows = entries.iter().map(|e| {

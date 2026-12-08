@@ -264,8 +264,9 @@ pub fn watch(interface: String, to: Sender<Seen>) {
                 if tls_only != warned_tls {
                     warned_tls = tls_only;
                     if tls_only > 0 {
-                        ulat::info!("{} printer{} on {} take only IPP over TLS, which ulat doesn't do: not mirrored",
-                                    tls_only, if tls_only == 1 { "" } else { "s" }, interface);
+                        ulat::info!("{} on {} {} only IPP over TLS, which ulat doesn't do: not mirrored",
+                                    if tls_only == 1 { "1 printer".to_string() } else { format!("{} printers", tls_only) },
+                                    interface, if tls_only == 1 { "takes" } else { "take" });
                     }
                 }
                 let names = unique_names(&found.iter().map(|f| f.label.clone()).collect::<Vec<_>>());
