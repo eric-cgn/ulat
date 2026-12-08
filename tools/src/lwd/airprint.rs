@@ -184,16 +184,12 @@ pub fn media_for(desc: &Desc, info: &ps::Info) -> Option<String> {
         .cloned()
 }
 
-/// Whether the driver asked for gray: LaserWriter 8's color choices, as its jobs carry
-/// them.
-pub fn wants_gray(job: &[u8], info: &ps::Info) -> bool {
-    if let Some(v) = info.feature("ColorModel").or(info.feature("APPrintColorMode")) {
-        return v.eq_ignore_ascii_case("Gray") || v.eq_ignore_ascii_case("Grayscale");
-    }
-    ps::lines(&job[..job.len().min(65536)]).iter().any(|l| {
-        let l = String::from_utf8_lossy(l).to_ascii_lowercase();
-        l.starts_with("%rbi") && (l.contains("grayscale") || l.contains("blackandwhite") || l.contains("black and white"))
-    })
+/// Whether the job asks for gray with a PPD's ColorModel (or APPrintColorMode) feature.
+/// LaserWriter 8.3.4 and 8.7.1 make a Black and White job black and white themselves, with
+/// nothing in it that says so, and the printer prints it as it comes.
+pub fn wants_gray(info: &ps::Info) -> bool {
+    info.feature("ColorModel").or(info.feature("APPrintColorMode"))
+        .is_some_and(|v| v.eq_ignore_ascii_case("Gray") || v.eq_ignore_ascii_case("Grayscale"))
 }
 
 /// What a LaserWriter would say about a printer's state, or None when it's fine.
@@ -374,7 +370,7 @@ pub fn print(c: &Config, job: Job, events: Sender<Event>) {
     let c = c.clone();
     thread::spawn(move || {
         let done = |ok: bool, why: String| { let _ = events.send(Event::Done { job: job.id, ok, why }); };
-        let gray = !job.desc.color || wants_gray(&job.postscript, &job.info);
+        let gray = !job.desc.color || wants_gray(&job.info);
         let (format, device) = job.desc.output(gray);
         let work = PathBuf::from(&c.state).join("work");
         let base = format!("m{:06}", job.id);

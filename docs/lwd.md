@@ -146,7 +146,10 @@ A Mac prints to a mirrored printer as to any LaserWriter, and ulat-lwd behaves a
 - Its queries are answered from one of two PPDs of ulat's own (`ppd/`): "AirPrint
   LaserWriter", or "AirPrint Color LaserWriter" for a color printer. Auto Setup picks the
   one with the same product, when it's in the Mac's Printer Descriptions folder, and sets
-  the duplex unit as the printer has it. Only the color one offers Color and Grayscale.
+  the duplex unit as the printer has it. The color one says `*ColorDevice: True`, which
+  LaserWriter 8.7 shows as a color printer in the Chooser. Both drivers offer Color/Grayscale
+  and Black and White with either PPD, and make a Black and White job black and white
+  themselves.
 - Ghostscript makes the job into PDF, PWG raster or Apple raster, whichever the printer
   takes, and IPP sends it with the paper size, the sides and the color the Mac chose.
 - The end of the job goes back to the Mac only when the printer has finished it. Until
