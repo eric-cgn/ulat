@@ -13,7 +13,7 @@ library.
 | Program | What it does |
 |---|---|
 | `ulat-afpd` | An AppleShare file server. Host folders appear as volumes in the Chooser, read-only or writable. |
-| `ulat-lwd` | A LaserWriter. Macs print to it, and it saves each job as a PDF and can upload it by FTP. |
+| `ulat-lwd` | A LaserWriter. Macs print to it, and it saves each job as a PDF and can upload it by FTP. It can also show the network's AirPrint printers as LaserWriters and print to them. |
 | `ulat-macipd` | A MacIP gateway. MacTCP on a LocalTalk Mac gets TCP/IP through it. |
 
 Any Macintosh with at least System 6 and AppleShare 2.0.2 should work with these

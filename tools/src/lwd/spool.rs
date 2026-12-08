@@ -212,10 +212,20 @@ fn prune(dir: &Path, keep: usize) {
 /// with Ghostscript, safely: -dSAFER, as another user if set, and stopped if it runs
 /// too long.
 fn ghostscript(c: &Config, inputs: &[PathBuf], output: &Path) -> Result<(), String> {
+    run_ghostscript(c, inputs, output, &["-sDEVICE=pdfwrite".to_string(), format!("-sPAPERSIZE={}", c.paper)])?;
+    if !fs::read(output).unwrap_or_default().starts_with(b"%PDF") {
+        return Err("no pages".into());
+    }
+    Ok(())
+}
+
+/// Run Ghostscript on `inputs` with a device's arguments, into `output`: safely, as
+/// another user if set, and stopped if it runs too long.
+pub fn run_ghostscript(c: &Config, inputs: &[PathBuf], output: &Path, device: &[String]) -> Result<(), String> {
     let input = inputs.last().ok_or("nothing to run")?;
     let mut cmd = Command::new(&c.ghostscript);
-    cmd.args(["-q", "-dSAFER", "-dBATCH", "-dNOPAUSE", "-dNOPROMPT", "-sDEVICE=pdfwrite"])
-        .arg(format!("-sPAPERSIZE={}", c.paper))
+    cmd.args(["-q", "-dSAFER", "-dBATCH", "-dNOPAUSE", "-dNOPROMPT"])
+        .args(device)
         .arg(format!("-sOutputFile={}", output.display()))
         .args(inputs)
         .env_clear()
@@ -252,14 +262,70 @@ fn ghostscript(c: &Config, inputs: &[PathBuf], output: &Path) -> Result<(), Stri
     let said = String::from_utf8_lossy(&said);
     let tail: Vec<&str> = said.lines().filter(|l| !l.trim().is_empty()).collect();
     let tail = tail[tail.len().saturating_sub(4)..].join(" / ");
-    let pdf = fs::read(output).unwrap_or_default();
     if !status.success() {
         return Err(format!("Ghostscript failed ({}): {}", status, tail));
     }
-    if !pdf.starts_with(b"%PDF") {
+    if fs::metadata(output).map_or(0, |m| m.len()) == 0 {
         return Err(format!("no pages: {}", tail));
     }
     Ok(())
+}
+
+/// Finder info for a PDF in a folder ulat-afpd shares: type 'PDF ', creator 'CARO'
+/// (Acrobat Reader, which opens it on Mac OS 7.5 to 9).
+pub const PDF_FINDER_INFO: [u8; 32] = *b"PDF CARO\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+
+/// Put a PDF in `folder` under `name` (or name-2.pdf and so on, if that's taken), with
+/// its Finder info in `.finf/` if asked. The name it got.
+pub fn deliver(folder: &Path, name: &str, data: &[u8], finder_info: bool) -> Result<String, String> {
+    fs::create_dir_all(folder).map_err(|e| format!("{}: {}", folder.display(), e))?;
+    let stem = name.strip_suffix(".pdf").unwrap_or(name);
+    for n in 1..1000 {
+        let candidate = if n == 1 { name.to_string() } else {
+            let suffix = format!("-{}.pdf", n);
+            format!("{}{}", &stem[..stem.len().min(31 - suffix.len())], suffix)
+        };
+        let path = folder.join(&candidate);
+        if path.exists() {
+            continue;
+        }
+        let part = folder.join(format!(".{}.part", candidate));
+        fs::write(&part, data).and_then(|_| fs::rename(&part, &path)).map_err(|e| format!("{}: {}", path.display(), e))?;
+        if finder_info {
+            let finf = folder.join(".finf");
+            if let Err(e) = fs::create_dir_all(&finf).and_then(|_| fs::write(finf.join(&candidate), PDF_FINDER_INFO)) {
+                ulat::warn!("Finder info for {}: {}", candidate, e);
+            }
+        }
+        return Ok(candidate);
+    }
+    Err(format!("{}: no free name for {}", folder.display(), name))
+}
+
+/// Move what's in the outbox to the folder, in order.
+fn to_folder(c: &Config, state: &Path, outbox: &Path, folder: &Path) {
+    let mut pdfs: Vec<PathBuf> = fs::read_dir(outbox).into_iter().flatten().flatten().map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "pdf")).collect();
+    pdfs.sort();
+    for pdf in pdfs {
+        let name_file = pdf.with_extension("name");
+        let name = fs::read_to_string(&name_file).unwrap_or_else(|_| "print.pdf".into());
+        let Ok(data) = fs::read(&pdf) else { continue };
+        match deliver(folder, &name, &data, c.finder_info) {
+            Ok(stored) => {
+                ulat::info!("\"{}\" in {}", stored, folder.display());
+                if let Some(count) = pdf.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse::<u64>().ok()) {
+                    history::record(state, "uploaded", count, &when(), &[&stored, &folder.to_string_lossy()]);
+                }
+                let _ = fs::remove_file(&pdf);
+                let _ = fs::remove_file(&name_file);
+            }
+            Err(e) => {
+                ulat::warn!("{}", e);
+                break;
+            }
+        }
+    }
 }
 
 fn uploader(c: Config, state: PathBuf, wakes: Receiver<()>) {
@@ -271,7 +337,12 @@ fn uploader(c: Config, state: PathBuf, wakes: Receiver<()>) {
             _ => {}
         }
         let Some(ftp) = &c.ftp else {
-            wait = Duration::from_secs(3600);
+            if let Some(folder) = &c.folder {
+                to_folder(&c, &state, &outbox, Path::new(folder));
+                wait = Duration::from_secs(60);
+            } else {
+                wait = Duration::from_secs(3600);
+            }
             continue;
         };
         let mut pdfs: Vec<PathBuf> = fs::read_dir(&outbox).into_iter().flatten().flatten().map(|e| e.path())
@@ -329,5 +400,16 @@ mod tests {
         assert_eq!(fields(&c, &job, 1).sender, "Eric");
         job.mac_name = Some("Plus".into());
         assert_eq!(fields(&c, &job, 1).sender, "Plus");
+    }
+
+    #[test]
+    fn pdfs_into_a_folder_with_finder_info() {
+        let d = std::env::temp_dir().join(format!("lwd-folder-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        assert_eq!(deliver(&d, "001-1208-1000-test.pdf", b"%PDF-1.4", true).unwrap(), "001-1208-1000-test.pdf");
+        assert_eq!(deliver(&d, "001-1208-1000-test.pdf", b"%PDF-1.4", true).unwrap(), "001-1208-1000-test-2.pdf");
+        assert_eq!(&fs::read(d.join(".finf").join("001-1208-1000-test-2.pdf")).unwrap()[..8], b"PDF CARO");
+        assert_eq!(fs::read(d.join("001-1208-1000-test.pdf")).unwrap(), b"%PDF-1.4");
+        let _ = fs::remove_dir_all(&d);
     }
 }

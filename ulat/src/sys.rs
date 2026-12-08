@@ -175,6 +175,20 @@ pub fn ltoudp_socket(group: Ip, port: u16, on: Ip, ttl: u32) -> io::Result<std::
     Ok(s)
 }
 
+/// A UDP socket for asking a multicast group from one interface (multicast DNS's
+/// one-shot queries): bound to that interface's address on a port of its own, sending
+/// from it, not hearing itself.
+pub fn query_socket(on: Ip) -> io::Result<std::net::UdpSocket> {
+    use std::net::{Ipv4Addr, UdpSocket};
+    use std::os::fd::AsRawFd;
+    let s = UdpSocket::bind((Ipv4Addr::from(on), 0))?;
+    s.set_multicast_loop_v4(false)?;
+    s.set_multicast_ttl_v4(255)?;
+    s.set_nonblocking(true)?;
+    check(unsafe { setsockopt(s.as_raw_fd(), IPPROTO_IP, IP_MULTICAST_IF, on.as_ptr() as *const c_void, 4) })?;
+    Ok(s)
+}
+
 /// Wait up to `timeout_ms` for any of `fds` to have something to read: which did. A
 /// signal ends the wait early, with nothing ready.
 pub fn wait(fds: &[i32], timeout_ms: i32) -> io::Result<Vec<bool>> {

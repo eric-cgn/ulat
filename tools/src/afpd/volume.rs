@@ -65,6 +65,7 @@ const GUESSES: &[(&str, &[u8; 4], &[u8; 4])] = &[
     ("txt", b"TEXT", b"ttxt"), ("html", b"TEXT", b"MOSS"), ("htm", b"TEXT", b"MOSS"), ("sit", b"SIT!", b"SITx"),
     ("hqx", b"TEXT", b"SITx"), ("bin", b"BINA", b"SITx"), ("sea", b"APPL", b"aust"), ("gif", b"GIFf", b"ogle"),
     ("jpg", b"JPEG", b"ogle"), ("jpeg", b"JPEG", b"ogle"), ("dsk", b"dImg", b"dCpy"), ("img", b"dImg", b"dCpy"),
+    ("pdf", b"PDF ", b"CARO"),
 ];
 
 pub fn afp_time(unix: i64) -> i32 {

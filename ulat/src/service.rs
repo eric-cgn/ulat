@@ -99,12 +99,15 @@ pub struct Runtime {
     nbp_id: u8,
     announced: Vec<bool>,
     state: Option<PathBuf>,
+    /// The names last registered: a service whose names change (a printer that comes or
+    /// goes) has them registered again.
+    registered: Vec<Name>,
 }
 
 impl Runtime {
     pub fn new(links: Vec<Link>) -> Runtime {
         let n = links.len();
-        Runtime { links, start: Instant::now(), nbp_id: 0, announced: vec![false; n], state: None }
+        Runtime { links, start: Instant::now(), nbp_id: 0, announced: vec![false; n], state: None, registered: vec![] }
     }
 
     /// Keep each link's address in `dir`/addresses, and start from it next time, so Macs
@@ -175,6 +178,7 @@ impl Runtime {
             if self.links[i].port.ready() && !self.announced[i] {
                 self.announced[i] = true;
                 let names = service.names();
+                self.registered = names.clone();
                 let l = &mut self.links[i];
                 l.port.names().clear();
                 for (object, typ, socket) in &names {
@@ -191,6 +195,13 @@ impl Runtime {
         }
         let mut net = Net { links: &mut self.links, nbp_id: &mut self.nbp_id, now };
         service.tick(&mut net);
+        let names = service.names();
+        if names != self.registered && self.announced.iter().any(|a| *a) {
+            crate::info!("names now: {}", names.iter().map(|(o, t, s)| format!("{}:{} on socket {}",
+                crate::macroman::decode(o), crate::macroman::decode(t), s)).collect::<Vec<_>>().join(", "));
+            self.rename(service);
+            self.registered = names;
+        }
         Ok(())
     }
 

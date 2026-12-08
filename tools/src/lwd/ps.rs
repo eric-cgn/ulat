@@ -96,6 +96,18 @@ pub struct Info {
     /// %%Creator: the application
     pub creator: Vec<u8>,
     pub pages: Option<u32>,
+    /// What the driver chose, from `%%BeginFeature:` and `%%IncludeFeature:` (the first
+    /// of each): ("PageSize", "A4"), ("Duplex", "DuplexNoTumble"). PageRegion counts as
+    /// PageSize.
+    pub features: Vec<(String, String)>,
+    /// The first `%%DocumentMedia:`'s width and height in points
+    pub media: Option<(f64, f64)>,
+}
+
+impl Info {
+    pub fn feature(&self, key: &str) -> Option<&str> {
+        self.features.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
 }
 
 /// The job's title, user, application, and page count, from its comments. The page
@@ -123,14 +135,78 @@ pub fn info(job: &[u8]) -> Info {
             }
         } else if l.starts_with(b"%%Page:") {
             page_comments += 1;
+        } else if let Some(v) = after(l, b"%%BeginFeature:").or_else(|| after(l, b"%%IncludeFeature:")) {
+            let s = String::from_utf8_lossy(v);
+            let mut w = s.split_whitespace();
+            if let (Some(k), Some(val)) = (w.next(), w.next()) {
+                let k = k.trim_start_matches('*');
+                let k = if k == "PageRegion" { "PageSize" } else { k };
+                if !i.features.iter().any(|(f, _)| f == k) {
+                    i.features.push((k.to_string(), val.to_string()));
+                }
+            }
+        } else if let Some(v) = after(l, b"%%DocumentMedia:") {
+            if i.media.is_none() {
+                // (name) or name, then width and height
+                let s = String::from_utf8_lossy(v);
+                let rest = match s.strip_prefix('(') {
+                    Some(r) => r.split_once(')').map(|(_, r)| r.to_string()).unwrap_or_default(),
+                    None => s.split_once(char::is_whitespace).map(|(_, r)| r.to_string()).unwrap_or_default(),
+                };
+                let mut w = rest.split_whitespace().filter_map(|x| x.parse::<f64>().ok());
+                if let (Some(a), Some(b)) = (w.next(), w.next()) {
+                    i.media = Some((a, b));
+                }
+            }
         }
     }
     i.pages = pages.or((page_comments > 0).then_some(page_comments));
     i
 }
 
+/// A query job: its first line says so (`%!PS-Adobe-3.0 Query`; LaserWriter 8 sends one
+/// with no query in it), or it holds queries.
 pub fn is_query(job: &[u8]) -> bool {
-    lines(job).iter().any(|l| l.starts_with(b"%%?Begin"))
+    let ls = lines(job);
+    ls.first().is_some_and(|l| l.starts_with(b"%!PS-Adobe-") && trim(l).ends_with(b" Query"))
+        || ls.iter().any(|l| l.starts_with(b"%%?Begin"))
+}
+
+/// A printer's own answers to the driver's queries, for a printer with a PPD (the
+/// mirrored AirPrint printers): each keyword's value as the PPD writes it, quotes and
+/// all, as the PPD's query code makes a printer print it (`"3"` for *LanguageLevel).
+#[derive(Clone, Debug, Default)]
+pub struct Answers {
+    values: Vec<(String, String)>,
+}
+
+impl Answers {
+    /// From a PPD's main keywords, with `overrides` (keyword, value) taking their place.
+    pub fn from_ppd(ppd: &str, overrides: &[(&str, &str)]) -> Answers {
+        let mut values: Vec<(String, String)> = overrides.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        for l in ppd.lines() {
+            let Some(rest) = l.strip_prefix('*') else { continue };
+            let Some((k, v)) = rest.split_once(':') else { continue };
+            if k.contains(char::is_whitespace) || k.starts_with('%') || k.starts_with('?') {
+                continue;
+            }
+            if !values.iter().any(|(key, _)| key == k) {
+                values.push((k.to_string(), v.trim().to_string()));
+            }
+        }
+        Answers { values }
+    }
+
+    /// `*Key` (or `*?Key`): its value, or its option's default.
+    pub fn get(&self, key: &str) -> Option<&str> {
+        let key = key.trim_start_matches('*').trim_start_matches('?');
+        let find = |k: &str| self.values.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
+        find(key).or_else(|| find(&format!("Default{}", key)))
+    }
+
+    fn unquoted(&self, key: &str) -> Option<&str> {
+        self.get(key).map(|v| v.trim_matches('"'))
+    }
 }
 
 /// The procsets the printer has, by name and version (`"(AppleDict md)" 68 0`), each a
@@ -382,11 +458,11 @@ pub fn has_exitserver(job: &[u8]) -> bool {
 /// What a printer would have said by now, partway through a job: the answers to the
 /// queries that are complete, or the exitserver message once that line has come. It's
 /// always the start of what the whole job gets, so only what's new need be sent.
-pub fn interim(job: &[u8], procsets: &Procsets) -> Vec<u8> {
+pub fn interim(job: &[u8], procsets: &Procsets, printer: Option<&Answers>) -> Vec<u8> {
     let whole_lines = job.iter().rposition(|&c| c == b'\r' || c == b'\n').map_or(0, |i| i + 1);
     let job = &job[..whole_lines];
     if is_query(job) {
-        answer(job, procsets)
+        answer(job, procsets, printer)
     } else if has_exitserver(job) {
         EXITSERVER.to_vec()
     } else {
@@ -395,7 +471,8 @@ pub fn interim(job: &[u8], procsets: &Procsets) -> Vec<u8> {
 }
 
 /// The answers to a query job's queries, one line each, as a LaserWriter gives them.
-pub fn answer(job: &[u8], procsets: &Procsets) -> Vec<u8> {
+/// `printer`: the printer's own answers, when it has a PPD.
+pub fn answer(job: &[u8], procsets: &Procsets, printer: Option<&Answers>) -> Vec<u8> {
     let mut out = vec![];
     let mut open: Option<Vec<u8>> = None; // the Begin line of the query we're in
     for l in lines(job) {
@@ -434,6 +511,29 @@ pub fn answer(job: &[u8], procsets: &Procsets) -> Vec<u8> {
             b"%%?BeginSpoolerQuery" => out.extend_from_slice(b"0\n"),
             b"%%?BeginProcSetQuery" => {
                 out.extend_from_slice(&procsets.answer(&words(&args), default));
+                out.push(b'\n');
+            }
+            b"%%?BeginFeatureQuery" if printer.is_some_and(|p| p.get(&words(&args)).is_some()) => {
+                out.extend_from_slice(printer.unwrap().get(&words(&args)).unwrap_or("").as_bytes());
+                out.push(b'\n');
+            }
+            b"%%?BeginPrinterQuery" if printer.is_some_and(|p| p.unquoted("PSVersion").is_some_and(|v| v.contains(' '))) => {
+                // revision, version, product, a line each (netatalk's papd answers so)
+                let p = printer.unwrap();
+                let (v, rev) = p.unquoted("PSVersion").unwrap().split_once(' ').unwrap();
+                out.extend_from_slice(format!("{}\n{}\n{}\n", rev.trim(), v, p.unquoted("Product").unwrap_or("")).as_bytes());
+            }
+            // LaserWriter 8's own: binary data is fine over PAP, the memory as a quoted
+            // number, and a printer, not a spooler
+            b"%%?BeginQuery" if printer.is_some() => {
+                let a = String::from_utf8_lossy(&args);
+                let answer = match a.split_whitespace().next().unwrap_or("") {
+                    "ADOIsBinaryOK?" => b"True".to_vec(),
+                    "ADORamSize" => b"\"16777216\"".to_vec(),
+                    "ADOSpooler" => b"0".to_vec(),
+                    _ => default.to_vec(),
+                };
+                out.extend_from_slice(&answer);
                 out.push(b'\n');
             }
             _ => {
@@ -498,15 +598,15 @@ serverdict begin exitserver\r%%EndExitServer\r%%Title: Laser Prep\r%%BeginProcSe
     fn answers_the_laserwriter_drivers_queries() {
         let mut r = Procsets::new(None);
         assert!(is_query(QUERIES));
-        assert_eq!(answer(QUERIES, &r), b"unknown\n");
-        assert_eq!(answer(SPOOLER, &r), b"0\n");
-        let fonts = answer(FONTLIST, &r);
+        assert_eq!(answer(QUERIES, &r, None), b"unknown\n");
+        assert_eq!(answer(SPOOLER, &r, None), b"0\n");
+        let fonts = answer(FONTLIST, &r, None);
         assert!(fonts.starts_with(b"AvantGarde-Book\n") && fonts.ends_with(b"ZapfDingbats\n*\n"));
         // LaserWriter 7's PatchPrep comes with exitserver and is kept, but its query
         // still gets "unknown"
         assert!(r.take(PATCH_PREP));
         assert!(!is_query(PATCH_PREP));
-        assert_eq!(answer(QUERIES, &r), b"unknown\n");
+        assert_eq!(answer(QUERIES, &r, None), b"unknown\n");
         assert_eq!(r.names(), vec!["\"(AppleDict md)\" 71 0"]);
     }
 
@@ -514,11 +614,11 @@ serverdict begin exitserver\r%%EndExitServer\r%%Title: Laser Prep\r%%BeginProcSe
     fn laserwriter_5_gets_laser_prep() {
         let mut r = Procsets::new(None);
         // Not loaded: the driver sends Laser Prep 68 with exitserver, which is kept
-        assert_eq!(answer(LASER_PREP_QUERY, &r), b"0\n");
+        assert_eq!(answer(LASER_PREP_QUERY, &r, None), b"0\n");
         assert!(r.take(PATCH_PREP));
-        assert_eq!(answer(LASER_PREP_QUERY, &r), b"0\n", "71 isn't 68");
+        assert_eq!(answer(LASER_PREP_QUERY, &r, None), b"0\n", "71 isn't 68");
         assert!(r.take(LASER_PREP));
-        assert_eq!(answer(LASER_PREP_QUERY, &r), b"1\n");
+        assert_eq!(answer(LASER_PREP_QUERY, &r, None), b"1\n");
         // Its documents get 68, and only that
         let (pro, missing) = r.for_document(DOC_52);
         assert_eq!(pro.len(), 1);
@@ -526,8 +626,8 @@ serverdict begin exitserver\r%%EndExitServer\r%%Title: Laser Prep\r%%BeginProcSe
         assert!(pro[0].starts_with(b"%%Title: Laser Prep\r%%BeginProcSet: \"(AppleDict md)\" 68 0\r"));
         // Another version of Laser Prep, not there yet: "0" too. A procset that isn't
         // Laser Prep, not there: its default.
-        assert_eq!(answer(b"%%?BeginProcSetQuery: \"(AppleDict md)\" 65 0\r%%?EndProcSetQuery: unknown\r", &r), b"0\n");
-        assert_eq!(answer(b"%%?BeginProcSetQuery: \"(Other)\" 1 0\r%%?EndProcSetQuery: unknown\r", &r), b"unknown\n");
+        assert_eq!(answer(b"%%?BeginProcSetQuery: \"(AppleDict md)\" 65 0\r%%?EndProcSetQuery: unknown\r", &r, None), b"0\n");
+        assert_eq!(answer(b"%%?BeginProcSetQuery: \"(Other)\" 1 0\r%%?EndProcSetQuery: unknown\r", &r, None), b"unknown\n");
     }
 
     #[test]
@@ -557,22 +657,22 @@ serverdict begin exitserver\r%%EndExitServer\r%%Title: Laser Prep\r%%BeginProcSe
         let both = [QUERIES, FONTLIST].concat();
         let cut = QUERIES.windows(18).position(|w| w == b"%%?EndProcSetQuery").unwrap() + 10;
         let r = Procsets::new(None);
-        assert_eq!(interim(&both[..cut], &r), b"");
-        assert_eq!(interim(QUERIES, &r), b"unknown\n");
-        assert!(answer(&both, &r).starts_with(&interim(QUERIES, &r)));
+        assert_eq!(interim(&both[..cut], &r, None), b"");
+        assert_eq!(interim(QUERIES, &r, None), b"unknown\n");
+        assert!(answer(&both, &r, None).starts_with(&interim(QUERIES, &r, None)));
         // exitserver is acknowledged as soon as its line is in
         let init = b"%!PS-Adobe-2.0 ExitServer\r%%BeginExitServer: 0000000000\r0000000000\r\
 serverdict begin exitserver\r";
-        assert_eq!(interim(&init[..init.len() - 1], &r), b"");
-        assert_eq!(interim(init, &r), EXITSERVER);
-        assert_eq!(interim(b"%!PS-Adobe-2.0\r%%Title: (x)\r", &r), b"");
+        assert_eq!(interim(&init[..init.len() - 1], &r, None), b"");
+        assert_eq!(interim(init, &r, None), EXITSERVER);
+        assert_eq!(interim(b"%!PS-Adobe-2.0\r%%Title: (x)\r", &r, None), b"");
     }
 
     #[test]
     fn other_queries_get_their_defaults() {
         let q = b"%!PS-Adobe-3.0 Query\n%%?BeginFeatureQuery: *InputSlot\nfoo\n%%?EndFeatureQuery: Unknown\n\
 %%?BeginFontQuery: Times-Roman Chicago\n%%?EndFontQuery: *\n%%?BeginQuery: rUaSpooler\nfalse = flush\n%%?EndQuery: false\n";
-        assert_eq!(answer(q, &Procsets::new(None)), b"Unknown\n/Times-Roman:Yes\n/Chicago:No\n*\nfalse\n");
+        assert_eq!(answer(q, &Procsets::new(None), None), b"Unknown\n/Times-Roman:Yes\n/Chicago:No\n*\nfalse\n");
     }
 
     #[test]
@@ -643,5 +743,37 @@ serverdict begin exitserver\r";
     fn strings_for_pdfmark() {
         assert_eq!(pdf_text(b"a (b) \\"), "(a \\(b\\) \\\\)");
         assert_eq!(pdf_text(b"\xd2Caf\x8e\xd3"), "<FEFF201C00430061006600E9201D>");
+    }
+
+    #[test]
+    fn a_printers_own_answers() {
+        let ppd = "*PPD-Adobe: \"4.3\"\n*Product: \"(AirPrint LaserWriter)\"\n*PSVersion: \"(3010.000) 0\"\n\
+                   *LanguageLevel: \"3\"\n*DefaultResolution: 600dpi\n*DefaultAPOptionalDuplexer: False\n";
+        let a = Answers::from_ppd(ppd, &[("DefaultAPOptionalDuplexer", "True")]);
+        let r = Procsets::new(None);
+        let q = b"%!PS-Adobe-3.0 Query\r%%?BeginFeatureQuery: *Product\rstatusdict begin\r%%?EndFeatureQuery: Unknown\r\
+                  %%?BeginFeatureQuery: *LanguageLevel\r%%?EndFeatureQuery: Unknown\r\
+                  %%?BeginFeatureQuery: *?Resolution\r%%?EndFeatureQuery: Unknown\r\
+                  %%?BeginFeatureQuery: *APOptionalDuplexer\r%%?EndFeatureQuery: Unknown\r\
+                  %%?BeginFeatureQuery: *InstalledMemory\r%%?EndFeatureQuery: Unknown\r\
+                  %%?BeginQuery: ADOIsBinaryOK?\r%%?EndQuery: Unknown\r%%?BeginQuery: ADORamSize\r%%?EndQuery: Unknown\r\
+                  %%?BeginQuery: ADOSpooler\r0 ==\r%%?EndQuery: spooler\r\
+                  %%?BeginPrinterQuery\r%%?EndPrinterQuery: Unknown\r%%EOF\r";
+        assert_eq!(String::from_utf8_lossy(&answer(q, &r, Some(&a))),
+                   "\"(AirPrint LaserWriter)\"\n\"3\"\n600dpi\nTrue\nUnknown\nTrue\n\"16777216\"\n0\n0\n(3010.000)\n(AirPrint LaserWriter)\n");
+        // the PDF printer answers as before
+        assert_eq!(answer(b"%%?BeginQuery: ADOSpooler\r0 ==\r%%?EndQuery: spooler\r", &r, None), b"spooler\n");
+        assert!(is_query(b"%!PS-Adobe-3.0 Query\rflush\r%%EOF\r"));
+        assert_eq!(answer(b"%!PS-Adobe-3.0 Query\rflush\r%%EOF\r", &r, Some(&a)), b"");
+    }
+
+    #[test]
+    fn features_and_media() {
+        let i = info(b"%!PS-Adobe-3.0\r%%DocumentMedia: (Default) 612 792 0 () ()\r\
+                       %%BeginFeature: *PageRegion LetterSmall\r%%EndFeature\r%%BeginFeature: *Duplex DuplexNoTumble\r\
+                       %%IncludeFeature: *PageSize A4\r");
+        assert_eq!(i.feature("PageSize"), Some("LetterSmall"));
+        assert_eq!(i.feature("Duplex"), Some("DuplexNoTumble"));
+        assert_eq!(i.media, Some((612.0, 792.0)));
     }
 }

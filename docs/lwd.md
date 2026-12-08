@@ -116,6 +116,44 @@ its `.pdf`, the longest a Mac (HFS) allows, so the files can be copied to a Mac 
 they are: the title is shortened to fit. If the server refuses a name, ulat-lwd tries
 `name-2.pdf` and so on.
 
+## A folder instead of FTP
+
+With `[printer] folder` set and no FTP server, each PDF goes into that folder under its
+file name (`name-2.pdf` and so on if the name is taken). If the folder is one ulat-afpd
+shares, `finder_info = yes` gives each PDF Finder info in ulat-afpd's layout
+(`.finf/<name>`): type `PDF `, creator `CARO`, so the Finder shows it as an Acrobat
+Reader document.
+
+## AirPrint printers
+
+With `[airprint] mirror = yes`, ulat-lwd also finds the AirPrint printers on the network of
+`[airprint] interface` and shows each in the Chooser as a LaserWriter under its own name.
+`[printer] enabled = no` leaves only those.
+
+It finds them with multicast DNS, asking for `_ipp._tcp` every 30 seconds from a port of
+its own, so it publishes nothing and needs no resolver daemon. A printer is kept when its
+TXT record says it takes a driverless format (URF, PWG raster or PDF). One that stops
+answering for two minutes leaves the Chooser. Printers that take only IPP over TLS are
+left out and logged, because ulat has no TLS.
+
+A Mac prints to a mirrored printer as to any LaserWriter, and ulat-lwd behaves as one:
+
+- Its queries are answered from one of two PPDs of ulat's own (`ppd/`): "AirPrint
+  LaserWriter", or "AirPrint Color LaserWriter" for a color printer. Auto Setup picks the
+  one with the same product, when it's in the Mac's Printer Descriptions folder, and sets
+  the duplex unit as the printer has it. Only the color one offers Color and Grayscale.
+- Ghostscript makes the job into PDF, PWG raster or Apple raster, whichever the printer
+  takes, and IPP sends it with the paper size, the sides and the color the Mac chose.
+- The end of the job goes back to the Mac only when the printer has finished it. Until
+  then the status reads "printing", with the page when the printer says which. Out of
+  paper, a jam, an open cover or a printer that doesn't answer show as a LaserWriter shows
+  them (`PrinterError: out of paper`), in the status and in the job's output.
+- A job the printer fails ends with a LaserWriter's own error,
+  `%%[ Error: ioerror; OffendingCommand: showpage ]%%`.
+- A Mac that cancels, or closes its connection while it waits for the printer, cancels the
+  job at the printer. A driver that leaves as soon as it has sent its job, as LaserWriter
+  8.3 does, hasn't asked to cancel anything: the job prints, as it would on a LaserWriter.
+
 ## Status page
 
 With `[status] listen` set (such as `0.0.0.0:80`), ulat-lwd serves a page in HTML 3.2, so a

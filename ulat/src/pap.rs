@@ -1,8 +1,9 @@
 //! PAP, the Printer Access Protocol, from the printer's side (Inside AppleTalk,
 //! chapter 10). It runs on ATP.
 //!
-//! The printer listens on one socket, the server listening socket, whose name is
-//! registered with NBP. A Mac opens a connection there (OpenConn) and the printer
+//! A printer listens on one socket, the server listening socket, whose name is
+//! registered with NBP. One server can be several printers, each with a listening
+//! socket and a status of its own; their connections share one pool of sockets. A Mac opens a connection there (OpenConn) and the printer
 //! answers with a socket of its own for the connection. After that, data moves only
 //! when the other side asks for it: the printer sends SendData to the Mac to get the
 //! job, and the Mac sends SendData to the printer to read what the printer has to
@@ -47,8 +48,8 @@ const PARTIAL_MAX: usize = 64 * 1024;
 pub enum Out {
     /// An ATP packet to send, from one of our sockets.
     Send { to: Addr, from_socket: u8, packet: Vec<u8> },
-    /// A Mac opened a connection.
-    Opened { socket: u8, from: Addr },
+    /// A Mac opened a connection, to the printer listening on `sls`.
+    Opened { socket: u8, sls: u8, from: Addr },
     /// A whole job (everything up to an EOF). Answer with `Server::reply`.
     Job { socket: u8, from: Addr, data: Vec<u8> },
     /// The job so far, while it's still short enough to hold queries or an exitserver
@@ -69,6 +70,8 @@ struct Read {
 
 struct Conn {
     id: u8,
+    /// The listening socket it was opened on: which printer it's to.
+    sls: u8,
     /// The Mac's end: its ATP responding socket.
     peer: Addr,
     /// How many packets the Mac takes in one answer.
@@ -94,9 +97,8 @@ struct Conn {
 }
 
 pub struct Server {
-    /// The server listening socket.
-    pub sls: u8,
-    pub status: Vec<u8>,
+    /// The listening sockets, each with its status: one per printer.
+    listeners: Vec<(u8, Vec<u8>)>,
     pub max_connections: usize,
     conns: HashMap<u8, Conn>,
     xo: XoCache,
@@ -113,15 +115,54 @@ fn pstring(s: &[u8]) -> Vec<u8> {
 
 impl Server {
     pub fn new(sls: u8, tid_seed: u16) -> Server {
-        Server { sls, status: b"status: idle".to_vec(), max_connections: 4, conns: HashMap::new(),
+        Server { listeners: vec![(sls, b"status: idle".to_vec())], max_connections: 4, conns: HashMap::new(),
                  xo: XoCache::default(), next_socket: FIRST_SOCKET, next_tid: tid_seed }
     }
 
-    /// The sockets the server answers on: the listening socket and every connection's.
+    /// Listen on another socket, as another printer. Not one of the connections' pool
+    /// (FIRST_SOCKET to LAST_SOCKET).
+    pub fn listen(&mut self, sls: u8) {
+        if !self.listeners.iter().any(|(s, _)| *s == sls) {
+            self.listeners.push((sls, b"status: idle".to_vec()));
+        }
+    }
+
+    /// Stop listening on a socket. Its connections go on until they end.
+    pub fn unlisten(&mut self, sls: u8) {
+        self.listeners.retain(|(s, _)| *s != sls);
+    }
+
+    pub fn listening(&self) -> Vec<u8> {
+        self.listeners.iter().map(|(s, _)| *s).collect()
+    }
+
+    /// What SendStatus and OpenConnReply say for the printer on `sls`.
+    pub fn set_status(&mut self, sls: u8, status: &[u8]) {
+        if let Some(l) = self.listeners.iter_mut().find(|(s, _)| *s == sls) {
+            l.1 = status.to_vec();
+        }
+    }
+
+    fn status_of(&self, sls: u8) -> Vec<u8> {
+        self.listeners.iter().find(|(s, _)| *s == sls).map(|(_, st)| st.clone()).unwrap_or_default()
+    }
+
+    /// The sockets the server answers on: the listening sockets and the connections'
+    /// pool, every one of the pool whether in use or not (a runtime takes its sockets once).
     pub fn sockets(&self) -> Vec<u8> {
         let mut v: Vec<u8> = (FIRST_SOCKET..=LAST_SOCKET).collect();
-        v.push(self.sls);
+        v.extend(self.listening());
         v
+    }
+
+    /// The connections to the printer listening on `sls`.
+    pub fn connections_to(&self, sls: u8) -> usize {
+        self.conns.values().filter(|c| c.sls == sls).count()
+    }
+
+    /// The listening socket a connection was opened on.
+    pub fn listener_of(&self, socket: u8) -> Option<u8> {
+        self.conns.get(&socket).map(|c| c.sls)
     }
 
     pub fn connections(&self) -> usize {
@@ -159,49 +200,50 @@ impl Server {
             }
             _ => {}
         }
-        if socket == self.sls {
-            self.listener_in(from, key, &p, now, out);
+        if self.listeners.iter().any(|(s, _)| *s == socket) {
+            self.listener_in(socket, from, key, &p, now, out);
         } else {
             self.connection_in(socket, from, key, p, now, out);
         }
     }
 
-    fn listener_in(&mut self, from: Addr, key: atp::Key, p: &Packet, now: f64, out: &mut Vec<Out>) {
+    fn listener_in(&mut self, sls: u8, from: Addr, key: atp::Key, p: &Packet, now: f64, out: &mut Vec<Out>) {
         if p.function() != atp::TREQ {
             return;
         }
         match p.user[1] {
             SEND_STATUS => {
                 let mut data = vec![0; 4];
-                data.extend(pstring(&self.status));
+                data.extend(pstring(&self.status_of(sls)));
                 for r in atp::response(p, vec![([0, STATUS, 0, 0], data)]) {
-                    Self::send(out, from, self.sls, &r);
+                    Self::send(out, from, sls, &r);
                 }
             }
             OPEN_CONN if p.data.len() >= 2 => {
                 let id = p.user[0];
                 let peer = (from.0, from.1, p.data[0]);
                 // The same Mac opening the same connection again: it missed our answer
-                let existing = self.conns.iter().find(|(_, c)| c.peer == peer && c.id == id).map(|(s, _)| *s);
+                let existing = self.conns.iter().find(|(_, c)| c.peer == peer && c.id == id && c.sls == sls)
+                    .map(|(s, _)| *s);
                 let socket = match existing {
                     Some(s) => Some(s),
                     None if self.conns.len() < self.max_connections => {
                         let s = self.free_socket();
-                        self.conns.insert(s, Conn { id, peer, quantum: p.data[1].clamp(1, 8), heard: now,
+                        self.conns.insert(s, Conn { id, sls, peer, quantum: p.data[1].clamp(1, 8), heard: now,
                                                      next_tickle: now + TICKLE_EVERY, seq: 0, request: None,
                                                      job: vec![], waiting: false, read: None, output: vec![],
                                                      eof: false, by_line: false });
-                        out.push(Out::Opened { socket: s, from: peer });
+                        out.push(Out::Opened { socket: s, sls, from: peer });
                         Some(s)
                     }
                     None => None,
                 };
                 let mut data = vec![socket.unwrap_or(0), FLOW_QUANTUM];
                 data.extend_from_slice(&if socket.is_some() { 0 } else { BUSY }.to_be_bytes());
-                data.extend(pstring(&self.status));
+                data.extend(pstring(&self.status_of(sls)));
                 let reply = atp::response(p, vec![([id, OPEN_CONN_REPLY, 0, 0], data)]);
                 for r in &reply {
-                    Self::send(out, from, self.sls, r);
+                    Self::send(out, from, sls, r);
                 }
                 if p.xo() {
                     self.xo.put(key, reply, now);
@@ -220,7 +262,7 @@ impl Server {
         loop {
             let s = self.next_socket;
             self.next_socket = if s >= LAST_SOCKET { FIRST_SOCKET } else { s + 1 };
-            if s != self.sls && !self.conns.contains_key(&s) {
+            if !self.listeners.iter().any(|(l, _)| *l == s) && !self.conns.contains_key(&s) {
                 return s;
             }
         }
@@ -415,7 +457,7 @@ mod tests {
         assert_eq!((*to, *from), (MAC, SLS));
         assert_eq!((reply.user, reply.data[1], &reply.data[2..4]), ([7, OPEN_CONN_REPLY, 0, 0], 8, &[0u8, 0][..]));
         let socket = reply.data[0];
-        assert!(out.contains(&Out::Opened { socket, from: (26010, 3, MAC_SOCKET) }));
+        assert!(out.contains(&Out::Opened { socket, sls: SLS, from: (26010, 3, MAC_SOCKET) }));
         let (to, from, send_data) = &p[1];
         assert_eq!((*to, *from), ((26010, 3, MAC_SOCKET), socket));
         assert_eq!((send_data.user[0], send_data.user[1], send_data.bitmap, send_data.xo()), (7, SEND_DATA, 0xff, true));
@@ -562,5 +604,24 @@ mod tests {
         assert!(sent(&out).iter().any(|(_, _, p)| p.user[1] == TICKLE));
         s.tick(200.0, &mut out);
         assert_eq!(s.connections(), 0);
+    }
+
+    #[test]
+    fn two_printers_on_one_server() {
+        let mut s = Server::new(SLS, 1);
+        s.listen(200);
+        s.set_status(200, b"status: PrinterError: out of paper");
+        assert!(s.sockets().contains(&200) && s.sockets().contains(&SLS));
+        let mut out = vec![];
+        s.atp_in(200, MAC, &treq(false, 1, 5, [0, SEND_STATUS, 0, 0], &[]), 0.0, &mut out);
+        assert_eq!(&sent(&out)[0].2.data[5..], b"status: PrinterError: out of paper");
+        out.clear();
+        s.atp_in(200, MAC, &treq(true, 1, 6, [9, OPEN_CONN, 0, 0], &[MAC_SOCKET, 8, 0, 0]), 0.0, &mut out);
+        let socket = sent(&out)[0].2.data[0];
+        assert!(out.contains(&Out::Opened { socket, sls: 200, from: (26010, 3, MAC_SOCKET) }));
+        assert_eq!((s.listener_of(socket), s.connections_to(200), s.connections_to(SLS)), (Some(200), 1, 0));
+        s.unlisten(200);
+        assert!(!s.sockets().contains(&200));
+        assert_eq!(s.connections_to(200), 1, "its connection goes on");
     }
 }

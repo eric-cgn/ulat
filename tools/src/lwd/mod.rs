@@ -6,15 +6,24 @@
 //! Ghostscript makes into a PDF as it is. It answers the driver's queries itself from
 //! the job's comments (see ps), and keeps the procsets drivers leave resident.
 //!
+//! With `[airprint] mirror = yes` it also shows the Macs every AirPrint printer on the
+//! network as a LaserWriter of its own, and sends their jobs to the real printers (see
+//! airprint).
+//!
 //! Its own sections, beside the common ones (see `ulat::daemon`):
 //!
-//!     [printer]     name = PDF Printer, type = LaserWriter, paper = letter, keep_jobs = no
+//!     [printer]     name = PDF Printer, type = LaserWriter, paper = letter, keep_jobs = no,
+//!                   enabled = yes, folder = DIR, finder_info = no, local_only = no
+//!     [airprint]    mirror = no, interface = IF
 //!     [ghostscript] command = gs, user = UID:GID (run it as), timeout = 300
 //!     [ftp]         host, port = 21, user, password or password_file, directory,
 //!                   passive = yes, timeout = 30, name = {count}-{mmdd}-{hhmm}-{title}.pdf
 
+pub mod airprint;
 pub mod ftp;
 pub mod history;
+pub mod ipp;
+pub mod mdns;
 pub mod name;
 pub mod ps;
 pub mod spool;
@@ -22,6 +31,8 @@ pub mod spool;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -35,14 +46,24 @@ pub const TOOL: Tool = Tool {
     about: "A LaserWriter for AppleTalk networks that makes PDFs.",
     config: "/etc/ulat/lwd.conf",
     sections: &[
-        ("printer", &["name", "type", "paper", "keep_jobs"]),
+        ("printer", &["name", "type", "paper", "keep_jobs", "enabled", "folder", "finder_info", "local_only"]),
+        ("airprint", &["mirror", "interface"]),
         ("ghostscript", &["command", "user", "timeout"]),
         ("ftp", &["host", "port", "user", "password", "password_file", "directory", "passive", "timeout", "name"]),
     ],
 };
 
-/// The server listening socket, where the name is registered.
+/// The PDF printer's server listening socket, where its name is registered.
 const SLS: u8 = 128;
+/// The mirrored printers' listening sockets: one each, from these.
+const MIRROR_SLS: std::ops::RangeInclusive<u8> = 192..=250;
+/// A Mac that closes its connection this soon after the end of its job hasn't waited
+/// for the printer (LaserWriter 8.3.4 never does); later, it's a cancel.
+const CLOSE_AT_ONCE: f64 = 2.0;
+/// What a LaserWriter says when a job fails, word for word: LaserWriter 8 parses it,
+/// and a longer error name made it crash in a test.
+const JOB_FAILED: &[u8] = b"%%[ Error: ioerror; OffendingCommand: showpage ]%%\n\
+                            %%[ Flushing: rest of job (to end-of-file) will be ignored ]%%\n";
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -61,10 +82,22 @@ pub struct Config {
     /// No host: PDFs stay in the state folder's outbox
     pub ftp: Option<ftp::Settings>,
     pub template: String,
+    /// The PDF printer is there (its name in the Chooser); without it, only mirrors
+    pub pdf: bool,
+    /// Without an FTP server: PDFs go to this folder instead of staying in the outbox
+    pub folder: Option<String>,
+    /// Write Finder info for each PDF in the folder (type PDF, creator Acrobat Reader),
+    /// in the layout ulat-afpd shares: `.finf/<name>`
+    pub finder_info: bool,
+    /// Answer only Macs on our own links' networks
+    pub local_only: bool,
+    /// Mirror the AirPrint printers found on this interface
+    pub mirror: Option<String>,
 }
 
 impl Config {
-    pub fn from(c: &Conf, state: &Path) -> Result<Config, String> {
+    pub fn from(conf: &Conf, state: &Path) -> Result<Config, String> {
+        let c = conf;
         let p = c.section("printer");
         let g = c.section("ghostscript");
         let f = c.section("ftp");
@@ -110,7 +143,23 @@ impl Config {
             gs_timeout: secs(g, "timeout", 300)?,
             ftp,
             template: f.get("name").unwrap_or(name::DEFAULT_TEMPLATE).into(),
+            pdf: p.flag("enabled")?.unwrap_or(true),
+            folder: p.get("folder").filter(|f| !f.is_empty()).map(str::to_string),
+            finder_info: p.flag("finder_info")?.unwrap_or(false),
+            local_only: p.flag("local_only")?.unwrap_or(false),
+            mirror: None,
         };
+        let a = conf.section("airprint");
+        let mut c = c;
+        if a.flag("mirror")?.unwrap_or(false) {
+            match a.get("interface").filter(|i| !i.is_empty()) {
+                Some(i) => c.mirror = Some(i.to_string()),
+                None => return Err("[airprint] mirror needs an interface".into()),
+            }
+        }
+        if !c.pdf && c.mirror.is_none() {
+            return Err("[printer] enabled = no leaves no printer: turn on [airprint] mirror".into());
+        }
         if c.name.is_empty() || c.name.len() > 32 || c.nbp_type.is_empty() || c.nbp_type.len() > 32 {
             return Err("[printer] name and type must be 1 to 32 characters".into());
         }
@@ -125,6 +174,32 @@ struct Live {
     links: Vec<(String, Cell)>,
     status: String,
     connections: usize,
+    /// The mirrored printers: (name, what it is, its status)
+    mirrors: Vec<(String, String, String)>,
+    tls_only: usize,
+}
+
+/// A mirrored printer, as the service keeps it.
+struct Slot {
+    desc: airprint::Desc,
+    state: airprint::State,
+    sls: u8,
+    /// It left the network: its name is gone, its connections go on until they end
+    gone: bool,
+}
+
+/// A mirrored printer's job, by the connection it came on.
+struct Pending {
+    id: u64,
+    sls: u8,
+    /// When its EOF came
+    eof_at: f64,
+    cancel: Arc<AtomicBool>,
+    /// The printer has it
+    sent: bool,
+    page: Option<i32>,
+    /// The printer error last said in the job's output
+    said_error: Option<&'static str>,
 }
 
 pub struct Printer {
@@ -141,6 +216,12 @@ pub struct Printer {
     live: Arc<Mutex<Live>>,
     /// When to look in reprint/ next
     next_reprint: f64,
+    mirrors: Vec<Slot>,
+    seen: Option<Receiver<airprint::Seen>>,
+    events: Receiver<airprint::Event>,
+    events_to: Sender<airprint::Event>,
+    pending: HashMap<u8, Pending>,
+    next_job: u64,
 }
 
 impl Printer {
@@ -176,8 +257,8 @@ impl Printer {
                     let link = self.link_of.get(&from_socket).copied().unwrap_or(0);
                     net.send(link, to, from_socket, atp::DDP_TYPE, packet);
                 }
-                Out::Opened { socket, from } => {
-                    ulat::info!("connection from {}.{} (socket {})", from.0, from.1, socket);
+                Out::Opened { socket, sls, from } => {
+                    ulat::info!("connection from {}.{} to {} (socket {})", from.0, from.1, self.printer_name(sls), socket);
                     // procsets put in the folder since
                     self.procsets.load(false);
                     if self.mac_names.len() > 64 {
@@ -188,7 +269,8 @@ impl Printer {
                     net.names_of(link, from.0, from.1);
                 }
                 Out::Partial { socket, from, data } => {
-                    let so_far = ps::interim(&data, &self.procsets);
+                    let answers = self.mirror_of(socket).map(|i| self.mirrors[i].desc.answers());
+                    let so_far = ps::interim(&data, &self.procsets, answers.as_ref());
                     let before = self.said.get(&socket).copied().unwrap_or(0);
                     if so_far.len() > before {
                         if ps::is_font_list(&data) && so_far.ends_with(b"*\n") {
@@ -207,6 +289,11 @@ impl Printer {
                     if self.c.keep_jobs {
                         self.keep(&data, "");
                     }
+                    if let Some(i) = self.mirror_of(socket) {
+                        self.mirror_job(i, socket, from, data, now, &mut more);
+                        queue.extend(more);
+                        continue;
+                    }
                     let mac_name = self.mac_names.get(&(from.0, from.1)).cloned().flatten();
                     let answer = job(&mut self.procsets, &self.jobs, (from.0, from.1), data, mac_name);
                     let before = self.said.remove(&socket).unwrap_or(0);
@@ -219,6 +306,16 @@ impl Printer {
                 }
                 Out::Closed { socket, from, in_job, partial } => {
                     self.said.remove(&socket);
+                    if let Some(p) = self.pending.remove(&socket) {
+                        if now - p.eof_at > CLOSE_AT_ONCE {
+                            ulat::info!("{}.{} cancelled its job on {}", from.0, from.1, self.printer_name(p.sls));
+                            p.cancel.store(true, Ordering::Relaxed);
+                        } else {
+                            ulat::info!("{}.{} left as soon as it had sent its job, as LaserWriter 8.3 does: the job \
+                                         prints", from.0, from.1);
+                        }
+                    }
+                    self.drop_gone();
                     if self.c.keep_jobs && !partial.is_empty() {
                         self.keep(&partial, "-cut");
                     }
@@ -229,6 +326,164 @@ impl Printer {
             }
             queue.extend(more);
         }
+    }
+
+    fn printer_name(&self, sls: u8) -> String {
+        if sls == SLS {
+            return self.c.name.clone();
+        }
+        self.mirrors.iter().find(|m| m.sls == sls).map(|m| format!("\"{}\"", m.desc.label)).unwrap_or_default()
+    }
+
+    /// The mirrored printer a connection is to.
+    fn mirror_of(&self, socket: u8) -> Option<usize> {
+        let sls = self.server.listener_of(socket)?;
+        self.mirrors.iter().position(|m| m.sls == sls)
+    }
+
+    /// A whole job for a mirrored printer: its queries answered from its PPD, a document
+    /// sent to the printer. The EOF that ends it goes back when the printer is done.
+    fn mirror_job(&mut self, i: usize, socket: u8, from: ulat::Addr, data: Vec<u8>, now: f64, out: &mut Vec<Out>) {
+        let answers = self.mirrors[i].desc.answers();
+        let before = self.said.remove(&socket).unwrap_or(0);
+        if ps::is_query(&data) {
+            let answer = ps::answer(&data, &self.procsets, Some(&answers));
+            ulat::debug!("query for {} from {}.{}: {}", self.mirrors[i].desc.label, from.0, from.1,
+                         String::from_utf8_lossy(&answer).lines().collect::<Vec<_>>().join(" | "));
+            let rest = answer.get(before..).unwrap_or(&[]);
+            if ps::is_font_list(&data) {
+                self.server.answer_by_line(socket, rest, now, out);
+            } else {
+                self.server.reply(socket, rest, now, out);
+            }
+            return;
+        }
+        if ps::is_empty(&data) {
+            return self.server.reply(socket, &[], now, out);
+        }
+        let info = ps::info(&data);
+        let said = if ps::has_exitserver(&data) { ps::EXITSERVER.to_vec() } else { vec![] };
+        let kept = self.procsets.take(&data);
+        if info.pages == Some(0) || (kept && info.pages.is_none()) {
+            return self.server.reply(socket, said.get(before..).unwrap_or(&[]), now, out);
+        }
+        let (prologue, _) = if kept { (vec![], vec![]) } else { self.procsets.for_document(&data) };
+        self.next_job += 1;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let user = name::word(&name::mac_roman(&info.user), 32);
+        let job = airprint::Job { id: self.next_job, desc: self.mirrors[i].desc.clone(), postscript: data, prologue, info,
+                                  user: if user.is_empty() { "macintosh".into() } else { user }, cancel: cancel.clone() };
+        ulat::info!("job {} from {}.{} for \"{}\"", job.id, from.0, from.1, job.desc.label);
+        airprint::print(&self.c, job, self.events_to.clone());
+        self.pending.insert(socket, Pending { id: self.next_job, sls: self.mirrors[i].sls, eof_at: now, cancel, sent: false,
+                                              page: None, said_error: None });
+    }
+
+    /// What the watcher saw: printers that came, went or changed.
+    fn seen(&mut self, s: airprint::Seen, out: &mut Vec<Out>) {
+        let _ = out;
+        for m in &mut self.mirrors {
+            m.gone = !s.mirrors.iter().any(|n| n.desc.key == m.desc.key);
+        }
+        for n in s.mirrors {
+            match self.mirrors.iter_mut().find(|m| m.desc.key == n.desc.key) {
+                Some(m) => {
+                    m.desc = n.desc;
+                    m.state = n.state;
+                }
+                None => {
+                    let used: Vec<u8> = self.mirrors.iter().map(|m| m.sls).collect();
+                    let Some(sls) = MIRROR_SLS.clone().find(|s| !used.contains(s)) else {
+                        ulat::warn!("no socket left for \"{}\"", n.desc.label);
+                        continue;
+                    };
+                    self.server.listen(sls);
+                    self.mirrors.push(Slot { desc: n.desc, state: n.state, sls, gone: false });
+                }
+            }
+        }
+        for m in self.mirrors.iter().filter(|m| m.gone) {
+            self.server.unlisten(m.sls);
+        }
+        self.drop_gone();
+        let mut l = self.live.lock().unwrap();
+        l.tls_only = s.tls_only;
+    }
+
+    /// Forget printers that left once their last connection has ended.
+    fn drop_gone(&mut self) {
+        let server = &self.server;
+        self.mirrors.retain(|m| !m.gone || server.connections_to(m.sls) > 0);
+    }
+
+    fn event(&mut self, e: airprint::Event, now: f64, out: &mut Vec<Out>) {
+        use airprint::Event;
+        let id = match &e {
+            Event::Sent { job, .. } | Event::Page { job, .. } | Event::Done { job, .. } => *job,
+        };
+        let socket = self.pending.iter().find(|(_, p)| p.id == id).map(|(s, _)| *s);
+        match e {
+            Event::Sent { .. } => {
+                if let Some(p) = socket.and_then(|s| self.pending.get_mut(&s)) {
+                    p.sent = true;
+                }
+            }
+            Event::Page { page, .. } => {
+                if let Some(p) = socket.and_then(|s| self.pending.get_mut(&s)) {
+                    p.page = Some(page);
+                }
+            }
+            Event::Done { ok, why, .. } => {
+                if ok {
+                    ulat::info!("job {} printed", id);
+                } else {
+                    ulat::warn!("job {} didn't print: {}", id, why);
+                }
+                if let Some(s) = socket {
+                    self.pending.remove(&s);
+                    if !ok {
+                        // the error while the job runs, as a printer says it; the EOF with
+                        // the Mac's next read
+                        self.server.say(s, JOB_FAILED, now, out);
+                    }
+                    self.server.reply(s, &[], now, out);
+                }
+            }
+        }
+    }
+
+    /// The mirrored printers' status, for the Chooser and the driver, and what a job's
+    /// output says when the printer has a problem.
+    fn mirror_status(&mut self, now: f64, out: &mut Vec<Out>) {
+        for m in &self.mirrors {
+            let error = airprint::printer_error(&m.state);
+            let job = self.pending.values().find(|p| p.sls == m.sls && p.sent);
+            let status = match (error, job) {
+                (Some(e), _) => format!("status: PrinterError: {}", e),
+                (None, Some(Pending { page: Some(n), .. })) => format!("status: printing page {}; source: AppleTalk", n),
+                (None, Some(_)) => "status: printing; source: AppleTalk".into(),
+                (None, None) if self.server.connections_to(m.sls) > 0 => "status: busy; source: AppleTalk".into(),
+                _ => "status: idle".into(),
+            };
+            self.server.set_status(m.sls, status.as_bytes());
+        }
+        let errors: Vec<(u8, Option<&'static str>)> = self.mirrors.iter().map(|m| (m.sls, airprint::printer_error(&m.state))).collect();
+        for (socket, p) in self.pending.iter_mut() {
+            let e = errors.iter().find(|(s, _)| *s == p.sls).and_then(|(_, e)| *e);
+            if e != p.said_error {
+                p.said_error = e;
+                if let Some(e) = e {
+                    self.server.say(*socket, format!("%%[ PrinterError: {} ]%%\n", e).as_bytes(), now, out);
+                }
+            }
+        }
+        let mut l = self.live.lock().unwrap();
+        l.mirrors = self.mirrors.iter().filter(|m| !m.gone).map(|m| {
+            (ulat::macroman::decode(&m.desc.name),
+             format!("{}, {}{}", m.desc.make_model, if m.desc.color { "color" } else { "black and white" },
+                     if m.desc.duplex { ", two-sided" } else { "" }),
+             airprint::printer_error(&m.state).unwrap_or("ready").to_string())
+        }).collect();
     }
 
     fn keep(&self, data: &[u8], suffix: &str) {
@@ -246,7 +501,14 @@ impl Service for Printer {
     }
 
     fn names(&self) -> Vec<ulat::service::Name> {
-        vec![(ulat::macroman::encode(&self.c.name), ulat::macroman::encode(&self.c.nbp_type), SLS)]
+        let mut v = vec![];
+        if self.c.pdf {
+            v.push((ulat::macroman::encode(&self.c.name), ulat::macroman::encode(&self.c.nbp_type), SLS));
+        }
+        for m in self.mirrors.iter().filter(|m| !m.gone) {
+            v.push((m.desc.name.clone(), b"LaserWriter".to_vec(), m.sls));
+        }
+        v
     }
 
     fn datagram(&mut self, net: &mut Net, link: LinkId, d: Datagram) {
@@ -292,12 +554,19 @@ impl Service for Printer {
             self.reprint();
         }
         let mut o = vec![];
+        while let Some(s) = self.seen.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.seen(s, &mut o);
+        }
+        while let Ok(e) = self.events.try_recv() {
+            self.event(e, net.now, &mut o);
+        }
         self.server.tick(net.now, &mut o);
+        self.mirror_status(net.now, &mut o);
         self.send(net, o);
         // The status the Chooser and the driver's dialog show as they are: plain text,
         // not the %%[ ]%% a printer puts around messages in a job's output
-        let busy = self.server.connections() > 0;
-        self.server.status = if busy { b"status: busy; source: AppleTalk".to_vec() } else { b"status: idle".to_vec() };
+        let busy = self.server.connections_to(SLS) > 0;
+        self.server.set_status(SLS, if busy { b"status: busy; source: AppleTalk" } else { b"status: idle" });
         let mut l = self.live.lock().unwrap();
         l.connections = self.server.connections();
         l.status = if busy { "busy".into() } else { "idle".into() };
@@ -311,7 +580,7 @@ fn job(procsets: &mut ps::Procsets, jobs: &std::sync::mpsc::Sender<spool::Job>, 
        mac_name: Option<String>) -> Vec<u8> {
     let info = ps::info(&data);
     if ps::is_query(&data) {
-        let answer = ps::answer(&data, procsets);
+        let answer = ps::answer(&data, procsets, None);
         ulat::info!("query \"{}\" from {}.{}: {}", name::mac_roman(&info.title), mac.0, mac.1,
                     String::from_utf8_lossy(&answer).lines().take(3).collect::<Vec<_>>().join(" "));
         return answer;
@@ -349,6 +618,12 @@ fn page(c: &Config, l: &Live, since: &str, destination: &str, state: &Path) -> P
     facts.push(("Running since", Cell::Text(since.into())));
     p.facts(facts);
     p.sections.push(daemon::status::Section::Facts(l.links.clone()));
+    if let Some(i) = &c.mirror {
+        let rows = l.mirrors.iter().map(|(n, what, st)| vec![n.clone().into(), what.clone().into(), st.clone().into()]).collect();
+        let none = format!("None found on {} yet.{}", i, if l.tls_only > 0 {
+            format!(" {} take only IPP over TLS.", l.tls_only) } else { String::new() });
+        p.table("AirPrint printers", &["Name", "Printer", "Status"], rows, &none);
+    }
     let rows = entries.iter().map(|e| {
         let from = format!("{}\n{}.{}{}", e.sender, e.net, e.node,
                            if e.user.is_empty() || e.user == e.sender { String::new() } else { format!("\nuser {}", e.user) });
@@ -385,13 +660,24 @@ pub fn main() {
         started.status(Arc::new(move || page(&c, &live.lock().unwrap(), &since, &destination, &state)));
     }
     let mut rt = Runtime::new(started.links());
+    for l in &mut rt.links {
+        l.port.set_local_only(c.local_only);
+    }
     rt.remember_addresses(&state);
+    let seen = c.mirror.as_ref().map(|i| {
+        let (to, from) = channel();
+        airprint::watch(i.clone(), to);
+        ulat::info!("mirroring the AirPrint printers on {}", i);
+        from
+    });
+    let (events_to, events) = channel();
     let seed = (rt.now().to_bits() ^ std::process::id() as u64) as u16;
     let mut procsets = ps::Procsets::new(Some(state.join("procsets")));
     procsets.adopt(&state.join("resident"));
     let mut printer = Printer { server: Server::new(SLS, seed), procsets,
                                 jobs, mac_names: HashMap::new(), said: HashMap::new(), link_of: HashMap::new(), live, c,
-                                next_reprint: 0.0 };
+                                next_reprint: 0.0, mirrors: vec![], seen, events, events_to, pending: HashMap::new(),
+                                next_job: 0 };
     daemon::run(&mut rt, &mut printer);
     started.finish();
 }
