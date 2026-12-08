@@ -17,6 +17,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY ulat ./ulat
 COPY tools ./tools
 COPY conf ./conf
+COPY ppd ./ppd
 RUN target="$(uname -m)-unknown-linux-musl" \
  && rustup target add "$target" \
  && cargo test --release --target "$target" \
