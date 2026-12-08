@@ -394,13 +394,18 @@ pub fn print(c: &Config, job: Job, events: Sender<Event>) {
         }
         let title = ulat::macroman::decode(&job.info.title);
         let title = if title.trim().is_empty() { "untitled".to_string() } else { title };
-        let pj = match ipp::print_job(&job.desc.uri, &job.user, &title, format, &job_attributes(&job, gray), &document,
+        let attributes = job_attributes(&job, gray);
+        let pj = match ipp::print_job(&job.desc.uri, &job.user, &title, format, &attributes, &document,
                                       Duration::from_secs(120)) {
             Ok(id) => id,
             Err(e) => return done(false, e),
         };
-        ulat::info!("\"{}\" to \"{}\" as {} ({} bytes of {}{})", title, job.desc.label, pj, document.len(), format,
-                    if gray { ", gray" } else { "" });
+        let settings: Vec<String> = attributes.iter().flat_map(|(_, _, v)| v).filter_map(|v| match v {
+            Value::Text(t) => Some(t.clone()),
+            _ => None,
+        }).collect();
+        ulat::info!("\"{}\" to \"{}\" as {} ({} bytes of {}{}{}{})", title, job.desc.label, pj, document.len(), format,
+                    if gray { ", gray" } else { "" }, if settings.is_empty() { "" } else { "; " }, settings.join(", "));
         let _ = events.send(Event::Sent { job: job.id, printer_job: pj });
         let mut page = 0;
         let mut misses = 0;
