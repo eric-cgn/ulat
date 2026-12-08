@@ -172,6 +172,28 @@ pub fn is_query(job: &[u8]) -> bool {
         || ls.iter().any(|l| l.starts_with(b"%%?Begin"))
 }
 
+/// A query job, and the document that follows it in the same job: LaserWriter 8.3.4 sends
+/// its last query and then the document without waiting for the end of the job, as a
+/// LaserWriter reads both from one stream. The query runs to its `%%EOF` line; the document
+/// is what follows, from its `%!` line, and is empty when nothing does.
+pub fn split_query(job: &[u8]) -> (&[u8], &[u8]) {
+    let first = lines(job).first().copied().unwrap_or(b"");
+    if !(first.starts_with(b"%!PS-Adobe-") && trim(first).ends_with(b" Query")) {
+        return (job, &[]);
+    }
+    for (s, e, next) in spans(job) {
+        if trim(&job[s..e]) == b"%%EOF" {
+            let rest = &job[next..];
+            let from = rest.iter().position(|c| !c.is_ascii_whitespace()).unwrap_or(rest.len());
+            if rest[from..].starts_with(b"%!") {
+                return (&job[..next], &rest[from..]);
+            }
+            break;
+        }
+    }
+    (job, &[])
+}
+
 /// A printer's own answers to the driver's queries, for a printer with a PPD (the
 /// mirrored AirPrint printers): each keyword's value as the PPD writes it, quotes and
 /// all, as the PPD's query code makes a printer print it (`"3"` for *LanguageLevel).
@@ -593,6 +615,17 @@ serverdict begin exitserver\r%%EndExitServer\r%%Title: Laser Prep\r%%BeginProcSe
 /md 250 dict def\r%%EndProcSet\r";
     const DOC_52: &[u8] = b"%!PS-Adobe-2.0\r%%Title: FrogFind!\r%%Creator: Mill\r\
 %%IncludeProcSet: \"(AppleDict md)\" 68 0\r%%EndComments\r%%EndProlog\r%%BeginDocumentSetup\rmd begin\r";
+
+    #[test]
+    fn a_query_and_then_a_document_in_one_job() {
+        let job = b"%!PS-Adobe-3.0 Query\r%%?BeginFontQuery: Helvetica\r%%?EndFontQuery: Unknown\r%%EOF\r\
+%!PS-Adobe-3.0\r%%Pages: 1\rshowpage\r%%EOF\r";
+        let (q, d) = split_query(job);
+        assert!(q.ends_with(b"%%EOF\r") && is_query(q));
+        assert!(d.starts_with(b"%!PS-Adobe-3.0\r%%Pages: 1") && d.ends_with(b"%%EOF\r"));
+        assert_eq!(split_query(QUERIES), (QUERIES, &b""[..]), "a query alone");
+        assert_eq!(split_query(DOC_52), (DOC_52, &b""[..]), "a document alone");
+    }
 
     #[test]
     fn answers_the_laserwriter_drivers_queries() {

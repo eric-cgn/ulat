@@ -286,7 +286,6 @@ impl Printer {
                     }
                 }
                 Out::Job { socket, from, data } => {
-                    let font_list = ps::is_font_list(&data);
                     if self.c.keep_jobs {
                         self.keep(&data, "");
                     }
@@ -295,8 +294,16 @@ impl Printer {
                         queue.extend(more);
                         continue;
                     }
+                    let (query, document) = ps::split_query(&data);
+                    let font_list = document.is_empty() && ps::is_font_list(&data);
                     let mac_name = self.mac_names.get(&(from.0, from.1)).cloned().flatten();
-                    let answer = job(&mut self.procsets, &self.jobs, (from.0, from.1), data, mac_name);
+                    let answer = if document.is_empty() {
+                        job(&mut self.procsets, &self.jobs, (from.0, from.1), data, mac_name)
+                    } else {
+                        let mut a = job(&mut self.procsets, &self.jobs, (from.0, from.1), query.to_vec(), mac_name.clone());
+                        a.extend(job(&mut self.procsets, &self.jobs, (from.0, from.1), document.to_vec(), mac_name));
+                        a
+                    };
                     let before = self.said.remove(&socket).unwrap_or(0);
                     let rest = answer.get(before..).unwrap_or(&[]);
                     if font_list {
@@ -347,6 +354,14 @@ impl Printer {
     fn mirror_job(&mut self, i: usize, socket: u8, from: ulat::Addr, data: Vec<u8>, now: f64, out: &mut Vec<Out>) {
         let answers = self.mirrors[i].desc.answers();
         let before = self.said.remove(&socket).unwrap_or(0);
+        let (query, document) = ps::split_query(&data);
+        if !document.is_empty() {
+            // the answer to the query now, then the document as a job of its own
+            let answer = ps::answer(query, &self.procsets, Some(&answers));
+            self.server.say(socket, answer.get(before..).unwrap_or(&[]), now, out);
+            let document = document.to_vec();
+            return self.mirror_job(i, socket, from, document, now, out);
+        }
         if ps::is_query(&data) {
             let answer = ps::answer(&data, &self.procsets, Some(&answers));
             ulat::debug!("query for {} from {}.{}: {}", self.mirrors[i].desc.label, from.0, from.1,
