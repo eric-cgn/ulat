@@ -26,10 +26,10 @@ pub const COLOR_PPD: &str = include_str!("../../../ppd/airprint-color-laserwrite
 const TIMEOUT: Duration = Duration::from_secs(20);
 const POLL: f64 = 5.0;
 const JOB_POLL: Duration = Duration::from_secs(2);
-const ATTRIBUTES: [&str; 12] = ["printer-make-and-model", "document-format-supported", "color-supported",
-    "sides-supported", "media-supported", "media-default", "printer-resolution-supported",
-    "pwg-raster-document-resolution-supported", "urf-supported", "printer-state", "printer-state-reasons",
-    "printer-state-message"];
+const ATTRIBUTES: [&str; 13] = ["printer-make-and-model", "document-format-supported", "color-supported",
+    "sides-supported", "media-supported", "printer-resolution-supported", "pwg-raster-document-resolution-supported",
+    "urf-supported", "print-scaling-supported", "printer-state", "printer-state-reasons", "printer-state-message",
+    "media-default"];
 
 /// What a mirrored printer is.
 #[derive(Clone, Debug, PartialEq)]
@@ -48,8 +48,10 @@ pub struct Desc {
     pub formats: Vec<String>,
     /// Its media, as PWG self-describing names (na_letter_8.5x11in)
     pub media: Vec<String>,
-    /// For raster, dots per inch
+    /// For raster, dots per inch: one the printer takes in the raster format it gets
     pub resolution: i32,
+    /// Whether it takes print-scaling none, to print a page as it is
+    pub no_scaling: bool,
 }
 
 /// What a mirrored printer says about itself now.
@@ -87,19 +89,33 @@ impl Desc {
                               &[("DefaultAPOptionalDuplexer", if self.duplex { "True" } else { "False" })])
     }
 
-    /// How a job goes to it: the document format and Ghostscript's device arguments.
-    pub fn output(&self, gray: bool) -> (&'static str, Vec<String>) {
+    /// The document format it gets: PDF, else PWG raster, else Apple raster.
+    pub fn format(&self) -> &'static str {
         let has = |f: &str| self.formats.iter().any(|x| x.eq_ignore_ascii_case(f));
-        let r = format!("-r{}", self.resolution);
         if has("application/pdf") {
-            ("application/pdf", vec!["-sDEVICE=pdfwrite".into()])
+            "application/pdf"
         } else if has("image/pwg-raster") {
-            // cupsColorSpace 18 is sGray, 19 sRGB
-            ("image/pwg-raster", vec!["-sDEVICE=pwgraster".into(), r, "-dcupsBitsPerColor=8".into(),
-                                      format!("-dcupsColorSpace={}", if gray { 18 } else { 19 })])
+            "image/pwg-raster"
         } else {
-            ("image/urf", vec![if gray { "-sDEVICE=urfgray" } else { "-sDEVICE=urfrgb" }.into(), r])
+            "image/urf"
         }
+    }
+
+    /// How a job goes to it: the document format and Ghostscript's arguments. `page` is the
+    /// page size in points for a job that sets none, as a LaserWriter prints such a job on
+    /// the paper it has. A job's own setpagedevice still sets its size.
+    pub fn output(&self, gray: bool, page: (f64, f64)) -> (&'static str, Vec<String>) {
+        let r = format!("-r{}", self.resolution);
+        let mut args: Vec<String> = match self.format() {
+            "application/pdf" => vec!["-sDEVICE=pdfwrite".into()],
+            // cupsColorSpace 18 is sGray, 19 sRGB
+            "image/pwg-raster" => vec!["-sDEVICE=pwgraster".into(), r, "-dcupsBitsPerColor=8".into(),
+                                       format!("-dcupsColorSpace={}", if gray { 18 } else { 19 })],
+            _ => vec![if gray { "-sDEVICE=urfgray" } else { "-sDEVICE=urfrgb" }.into(), r],
+        };
+        args.push(format!("-dDEVICEWIDTHPOINTS={}", page.0));
+        args.push(format!("-dDEVICEHEIGHTPOINTS={}", page.1));
+        (self.format(), args)
     }
 }
 
@@ -179,9 +195,46 @@ fn adobe_size(name: &str) -> Option<(f64, f64)> {
 /// The printer's media for a job: by the page size the driver chose, else by the size
 /// in %%DocumentMedia, within 2 points.
 pub fn media_for(desc: &Desc, info: &ps::Info) -> Option<String> {
-    let want = info.feature("PageSize").and_then(adobe_size).or(info.media)?;
-    desc.media.iter().find(|m| media_size(m).is_some_and(|(w, h)| (w - want.0).abs() <= 2.0 && (h - want.1).abs() <= 2.0))
+    media_of_size(desc, info.feature("PageSize").and_then(adobe_size).or(info.media)?)
+}
+
+/// The printer's media of this size in points, within 2 points, as it stands (not turned).
+pub fn media_of_size(desc: &Desc, size: (f64, f64)) -> Option<String> {
+    desc.media.iter().find(|m| media_size(m).is_some_and(|(w, h)| (w - size.0).abs() <= 2.0 && (h - size.1).abs() <= 2.0))
         .cloned()
+}
+
+/// The page size in points for a job that sets none with setpagedevice: the size the driver
+/// chose or named in %%DocumentMedia, else the PPD's default paper (US Letter). LaserWriter 8
+/// sends no code for an option at its PPD default: it takes the printer to be at its defaults.
+pub fn default_page(info: &ps::Info) -> (f64, f64) {
+    info.feature("PageSize").and_then(adobe_size).or(info.media).unwrap_or_else(|| {
+        let name = PPD.lines().find_map(|l| l.strip_prefix("*DefaultPageSize:")).unwrap_or("Letter");
+        adobe_size(name.trim()).unwrap_or((612.0, 792.0))
+    })
+}
+
+/// The size in points of the first page of a document Ghostscript made: from a PWG raster's
+/// page header, an Apple raster's, or a PDF's first MediaBox.
+pub fn rendered_size(format: &str, doc: &[u8]) -> Option<(f64, f64)> {
+    let be = |at: usize| doc.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as f64);
+    match format {
+        // the sync word, then cups_page_header2_t: PageSize[2] at 352, in points
+        "image/pwg-raster" if doc.starts_with(b"RaS2") => Some((be(4 + 352)?, be(4 + 356)?)),
+        // "UNIRAST\0", the page count, then each page's header: width, height and dpi at 12, 16, 20
+        "image/urf" if doc.starts_with(b"UNIRAST\0") => {
+            let (w, h, dpi) = (be(12 + 12)?, be(12 + 16)?, be(12 + 20)?);
+            (dpi > 0.0).then(|| (w * 72.0 / dpi, h * 72.0 / dpi))
+        }
+        "application/pdf" => {
+            let at = doc.windows(9).position(|w| w == b"/MediaBox")? + 9;
+            let rest = String::from_utf8_lossy(&doc[at..doc.len().min(at + 100)]).into_owned();
+            let inside = rest.trim_start().strip_prefix('[')?.split(']').next()?.to_string();
+            let n: Vec<f64> = inside.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+            (n.len() == 4).then(|| (n[2] - n[0], n[3] - n[1]))
+        }
+        _ => None,
+    }
 }
 
 /// Whether the job asks for gray with a PPD's ColorModel (or APPrintColorMode) feature.
@@ -221,13 +274,30 @@ pub fn printer_error(state: &State) -> Option<&'static str> {
     None
 }
 
-fn describe(f: &Found, name: Vec<u8>, a: &ipp::Attrs) -> Desc {
-    let res = ipp::ints(a, "pwg-raster-document-resolution-supported").into_iter().chain(
-        a.get("printer-resolution-supported").into_iter().flatten().filter_map(|v| match v {
+/// The resolution to send raster at: of those the printer takes in that format
+/// (pwg-raster-document-resolution-supported, or urf-supported's RS), the one nearest
+/// 300 dpi; printer-resolution-supported only when it says neither.
+fn raster_resolution(a: &ipp::Attrs, format: &str) -> i32 {
+    let dpi = |name: &str| -> Vec<i32> {
+        a.get(name).into_iter().flatten().filter_map(|v| match v {
             Value::Resolution(x, _) => Some(*x),
             _ => None,
-        })).filter(|r| *r >= 150).min_by_key(|r| (r - 300).abs()).unwrap_or(300);
-    Desc {
+        }).collect()
+    };
+    let mut res = match format {
+        "image/pwg-raster" => dpi("pwg-raster-document-resolution-supported"),
+        "image/urf" => ipp::texts(a, "urf-supported").iter().find_map(|t| t.strip_prefix("RS"))
+            .map(|rs| rs.split('-').filter_map(|x| x.parse().ok()).collect()).unwrap_or_default(),
+        _ => vec![],
+    };
+    if res.is_empty() {
+        res = dpi("printer-resolution-supported");
+    }
+    res.into_iter().filter(|r| *r >= 150).min_by_key(|r| (r - 300).abs()).unwrap_or(300)
+}
+
+fn describe(f: &Found, name: Vec<u8>, a: &ipp::Attrs) -> Desc {
+    let mut d = Desc {
         key: f.txt("uuid").map(str::to_string).unwrap_or_else(|| f.label.clone()),
         label: f.label.clone(),
         name,
@@ -237,8 +307,11 @@ fn describe(f: &Found, name: Vec<u8>, a: &ipp::Attrs) -> Desc {
         duplex: ipp::texts(a, "sides-supported").iter().any(|s| s.starts_with("two-sided")) || f.txt("duplex") == Some("T"),
         formats: ipp::texts(a, "document-format-supported"),
         media: ipp::texts(a, "media-supported"),
-        resolution: res,
-    }
+        resolution: 300,
+        no_scaling: ipp::texts(a, "print-scaling-supported").iter().any(|s| s == "none"),
+    };
+    d.resolution = raster_resolution(a, d.format());
+    d
 }
 
 fn state_of(a: &ipp::Attrs) -> State {
@@ -343,11 +416,23 @@ pub struct Job {
     pub cancel: Arc<AtomicBool>,
 }
 
-/// A job's attributes for the printer: the media, the sides and the color.
-pub fn job_attributes(job: &Job, gray: bool) -> Vec<ipp::Attr> {
+/// A job's attributes for the printer: the media, the scaling, the sides and the color.
+/// The media is the paper of the size Ghostscript made the page (`page`), and then the page
+/// prints as it is, with no scaling, its corner at the paper's corner, as on a LaserWriter.
+/// Without print-scaling the printer would do as it likes, and the usual 'auto' shrinks a
+/// whole page to fit inside its margins. A page of a size the printer has no paper for goes
+/// without media or scaling, for the printer to fit as it can.
+pub fn job_attributes(job: &Job, gray: bool, page: Option<(f64, f64)>) -> Vec<ipp::Attr> {
     let mut a = vec![];
-    if let Some(m) = media_for(&job.desc, &job.info) {
+    let media = match page {
+        Some(size) => media_of_size(&job.desc, size),
+        None => media_for(&job.desc, &job.info),
+    };
+    if let Some(m) = media {
         a.push((ipp::KEYWORD, "media", vec![Value::Text(m)]));
+        if page.is_some() && job.desc.no_scaling {
+            a.push((ipp::KEYWORD, "print-scaling", vec![Value::Text("none".into())]));
+        }
     }
     if let Some(sides) = match job.info.feature("Duplex") {
         Some("DuplexNoTumble") => Some("two-sided-long-edge"),
@@ -371,7 +456,7 @@ pub fn print(c: &Config, job: Job, events: Sender<Event>) {
     thread::spawn(move || {
         let done = |ok: bool, why: String| { let _ = events.send(Event::Done { job: job.id, ok, why }); };
         let gray = !job.desc.color || wants_gray(&job.info);
-        let (format, device) = job.desc.output(gray);
+        let (format, device) = job.desc.output(gray, default_page(&job.info));
         let work = PathBuf::from(&c.state).join("work");
         let base = format!("m{:06}", job.id);
         let mut inputs = vec![];
@@ -397,18 +482,21 @@ pub fn print(c: &Config, job: Job, events: Sender<Event>) {
         }
         let title = ulat::macroman::decode(&job.info.title);
         let title = if title.trim().is_empty() { "untitled".to_string() } else { title };
-        let attributes = job_attributes(&job, gray);
+        let attributes = job_attributes(&job, gray, rendered_size(format, &document));
         let pj = match ipp::print_job(&job.desc.uri, &job.user, &title, format, &attributes, &document,
                                       Duration::from_secs(120)) {
             Ok(id) => id,
             Err(e) => return done(false, e),
         };
-        let settings: Vec<String> = attributes.iter().flat_map(|(_, _, v)| v).filter_map(|v| match v {
-            Value::Text(t) => Some(t.clone()),
-            _ => None,
-        }).collect();
-        ulat::info!("\"{}\" to \"{}\" as {} ({} bytes of {}{}{}{})", title, job.desc.label, pj, document.len(), format,
-                    if gray { ", gray" } else { "" }, if settings.is_empty() { "" } else { "; " }, settings.join(", "));
+        let settings: Vec<String> = attributes.iter().flat_map(|(_, n, v)| v.iter().map(move |v| (n, v)))
+            .filter_map(|(n, v)| match v {
+                Value::Text(t) if *n == "print-scaling" => Some(format!("scaling {}", t)),
+                Value::Text(t) => Some(t.clone()),
+                _ => None,
+            }).collect();
+        let dpi = if format == "application/pdf" { String::new() } else { format!(" at {} dpi", job.desc.resolution) };
+        ulat::info!("\"{}\" to \"{}\" as {} ({} bytes of {}{}{}{}{})", title, job.desc.label, pj, document.len(), format,
+                    dpi, if gray { ", gray" } else { "" }, if settings.is_empty() { "" } else { "; " }, settings.join(", "));
         let _ = events.send(Event::Sent { job: job.id, printer_job: pj });
         let mut page = 0;
         let mut misses = 0;
@@ -464,7 +552,7 @@ mod tests {
                make_model: "Example".into(), color: true, duplex: true,
                formats: vec!["image/urf".into(), "image/pwg-raster".into()],
                media: vec!["na_letter_8.5x11in".into(), "iso_a4_210x297mm".into(), "custom_min_3x5in".into()],
-               resolution: 300 }
+               resolution: 300, no_scaling: true }
     }
 
     #[test]
@@ -493,20 +581,102 @@ mod tests {
         let job = Job { id: 1, desc: desc(), postscript: vec![], prologue: vec![], user: "u".into(),
                         info: ps::Info { features: vec![("Duplex".into(), "DuplexTumble".into())], ..Default::default() },
                         cancel: Arc::new(AtomicBool::new(false)) };
-        let a = job_attributes(&job, true);
+        let a = job_attributes(&job, true, None);
         assert!(a.contains(&(ipp::KEYWORD, "sides", vec![Value::Text("two-sided-short-edge".into())])));
         assert!(a.contains(&(ipp::KEYWORD, "print-color-mode", vec![Value::Text("monochrome".into())])));
+    }
+
+    /// The Brother HL-L2460DW's answers that matter here (Get-Printer-Attributes, 2026-12-08).
+    fn brother() -> ipp::Attrs {
+        let t = |v: &[&str]| v.iter().map(|x| Value::Text(x.to_string())).collect::<Vec<_>>();
+        let mut a = ipp::Attrs::new();
+        a.insert("document-format-supported".into(), t(&["application/octet-stream", "image/urf", "image/pwg-raster"]));
+        a.insert("printer-resolution-supported".into(),
+                 vec![Value::Resolution(600, 600), Value::Resolution(300, 300), Value::Resolution(1200, 1200)]);
+        a.insert("pwg-raster-document-resolution-supported".into(), vec![Value::Resolution(600, 600)]);
+        a.insert("urf-supported".into(), t(&["W8", "CP1", "IS4-1", "MT1-3-4-5-8", "OB10", "PQ3-4-5", "RS300-600-1200", "V1.5", "DM1"]));
+        a.insert("print-scaling-supported".into(), t(&["auto", "auto-fit", "fill", "fit", "none"]));
+        a.insert("media-supported".into(), t(&["iso_a4_210x297mm", "na_letter_8.5x11in", "na_legal_8.5x14in"]));
+        a.insert("sides-supported".into(), t(&["one-sided", "two-sided-long-edge", "two-sided-short-edge"]));
+        a.insert("color-supported".into(), vec![Value::Bool(false)]);
+        a
+    }
+
+    #[test]
+    fn raster_at_a_resolution_the_printer_takes_for_it() {
+        let a = brother();
+        assert_eq!(raster_resolution(&a, "image/pwg-raster"), 600, "PWG raster at 600 dpi only, not 300");
+        assert_eq!(raster_resolution(&a, "image/urf"), 300);
+        let mut b = a.clone();
+        b.remove("pwg-raster-document-resolution-supported");
+        assert_eq!(raster_resolution(&b, "image/pwg-raster"), 300, "printer-resolution-supported when it says nothing else");
+        let f = Found { label: "Ocotillo Laser Printer HL-L2460DW".into(), address: Ipv4Addr::new(192, 168, 68, 144),
+                        port: 631, resource: "ipp/print".into(), txt: vec![] };
+        let d = describe(&f, b"Ocotillo".to_vec(), &a);
+        assert_eq!((d.format(), d.resolution, d.no_scaling, d.color, d.duplex), ("image/pwg-raster", 600, true, false, true));
+    }
+
+    #[test]
+    fn a_page_with_no_size_is_the_ppds_paper() {
+        let mut info = ps::Info::default();
+        assert_eq!(default_page(&info), (612.0, 792.0), "LaserWriter 8.3.4 at the PPD's default sends no size");
+        info.media = Some((595.0, 842.0));
+        assert_eq!(default_page(&info), (595.0, 842.0));
+        info.features = vec![("PageSize".into(), "Legal".into())];
+        assert_eq!(default_page(&info), (612.0, 1008.0));
+        let (_, args) = desc().output(true, (612.0, 792.0));
+        assert!(args.contains(&"-dDEVICEWIDTHPOINTS=612".to_string()) && args.contains(&"-dDEVICEHEIGHTPOINTS=792".to_string()));
+    }
+
+    #[test]
+    fn the_media_is_the_size_of_the_page_made() {
+        // a PWG raster page header with PageSize 612 x 792
+        let mut pwg = b"RaS2".to_vec();
+        pwg.resize(4 + 1796, 0);
+        pwg[4 + 352..4 + 356].copy_from_slice(&612u32.to_be_bytes());
+        pwg[4 + 356..4 + 360].copy_from_slice(&792u32.to_be_bytes());
+        assert_eq!(rendered_size("image/pwg-raster", &pwg), Some((612.0, 792.0)));
+        // an Apple raster page of 2480 x 3508 dots at 300 dpi: A4
+        let mut urf = b"UNIRAST\0".to_vec();
+        urf.extend(1u32.to_be_bytes());
+        urf.extend([8, 0, 0, 4]);
+        for n in [0u32, 0, 2480, 3508, 300, 0, 0] {
+            urf.extend(n.to_be_bytes());
+        }
+        let a4 = rendered_size("image/urf", &urf).unwrap();
+        assert_eq!((a4.0.round(), a4.1.round()), (595.0, 842.0));
+        let pdf = b"%PDF-1.7\n2 0 obj\n<</Type/Page/MediaBox [0 0 612 1008]/Parent 3 0 R>>";
+        assert_eq!(rendered_size("application/pdf", pdf), Some((612.0, 1008.0)));
+        assert_eq!(rendered_size("image/pwg-raster", b"junk"), None);
+
+        // the job said A4 but its PostScript made Letter: the paper is the page's
+        let job = Job { id: 1, desc: desc(), postscript: vec![], prologue: vec![], user: "u".into(),
+                        info: ps::Info { features: vec![("PageSize".into(), "A4".into())], ..Default::default() },
+                        cancel: Arc::new(AtomicBool::new(false)) };
+        let a = job_attributes(&job, true, Some((612.0, 792.0)));
+        assert!(a.contains(&(ipp::KEYWORD, "media", vec![Value::Text("na_letter_8.5x11in".into())])));
+        assert!(a.contains(&(ipp::KEYWORD, "print-scaling", vec![Value::Text("none".into())])));
+        // a page the printer has no paper for: neither, and the printer fits it as it can
+        let a = job_attributes(&job, true, Some((792.0, 1224.0)));
+        assert!(!a.iter().any(|(_, n, _)| *n == "media" || *n == "print-scaling"));
+        // a printer that doesn't take print-scaling none gets only the media
+        let mut j = job;
+        j.desc.no_scaling = false;
+        let a = job_attributes(&j, true, Some((612.0, 792.0)));
+        assert!(a.iter().any(|(_, n, _)| *n == "media") && !a.iter().any(|(_, n, _)| *n == "print-scaling"));
     }
 
     #[test]
     fn the_output_follows_what_the_printer_takes() {
         let mut d = desc();
-        assert_eq!(d.output(false).0, "image/pwg-raster");
-        assert!(d.output(true).1.contains(&"-dcupsColorSpace=18".to_string()));
+        let letter = (612.0, 792.0);
+        assert_eq!(d.output(false, letter).0, "image/pwg-raster");
+        assert!(d.output(true, letter).1.contains(&"-dcupsColorSpace=18".to_string()));
         d.formats.retain(|f| f == "image/urf");
-        assert_eq!(d.output(true), ("image/urf", vec!["-sDEVICE=urfgray".into(), "-r300".into()]));
+        assert_eq!(d.output(true, letter), ("image/urf", vec!["-sDEVICE=urfgray".into(), "-r300".into(),
+                   "-dDEVICEWIDTHPOINTS=612".into(), "-dDEVICEHEIGHTPOINTS=792".into()]));
         d.formats.push("application/pdf".into());
-        assert_eq!(d.output(false).0, "application/pdf");
+        assert_eq!(d.output(false, letter).0, "application/pdf");
     }
 
     #[test]

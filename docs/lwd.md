@@ -152,6 +152,14 @@ A Mac prints to a mirrored printer as to any LaserWriter, and ulat-lwd behaves a
   themselves.
 - Ghostscript makes the job into PDF, PWG raster or Apple raster, whichever the printer
   takes, and IPP sends it with the paper size, the sides and the color the Mac chose.
+  Raster goes at a resolution the printer lists for that format.
+- The page prints as on a LaserWriter, at full size with its corner at the paper's corner.
+  ulat-lwd sends the paper of the size Ghostscript made the page, and print-scaling none,
+  because a printer left to its default of `auto` shrinks a whole page to fit inside its
+  margins. LaserWriter 8 sends no paper size when the Mac chose the PPD's default, US
+  Letter, so a job that sets none is made at the size in its `%%DocumentMedia`, or else US
+  Letter. Ghostscript's own default would be A4. A page of a size the printer has no paper
+  for goes without either, and the printer fits it as it can.
 - The end of the job goes back to the Mac only when the printer has finished it. Until
   then the status reads "printing", with the page when the printer says which. Out of
   paper, a jam, an open cover or a printer that doesn't answer show as a LaserWriter shows
