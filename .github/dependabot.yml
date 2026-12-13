@@ -1,0 +1,27 @@
+# Dependabot looks once a week at the crates in Cargo.lock and the base images in the
+# Dockerfile. For each, it opens one pull request for the minor and patch updates, and a
+# separate one for a new major version. The images are pinned by digest, and Dependabot
+# moves the digest with the tag.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
+    commit-message:
+      prefix: Cargo
+    groups:
+      crates:
+        update-types: [minor, patch]
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
+    commit-message:
+      prefix: Dockerfile
+    groups:
+      images:
+        update-types: [minor, patch]
