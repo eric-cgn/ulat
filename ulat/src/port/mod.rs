@@ -1,7 +1,9 @@
 //! Nodes: our place on an AppleTalk network, as an EtherTalk node on an Ethernet or a
-//! LocalTalk node on LToUDP. Each claims an address, learns its network and router,
-//! answers AARP or LLAP, NBP lookups for its names and AEP echoes, and hands up what's
-//! for us. Neither does any I/O; `Port` puts either behind one face.
+//! LocalTalk node on LToUDP. Each claims an address, learns its network and router if
+//! the network has one, answers AARP or LLAP, NBP lookups for its names and AEP echoes,
+//! and hands up what's for us. Without a router each works as Apple's nodes do: network
+//! 0 on LocalTalk, the startup range on EtherTalk, and the zone "*". Neither does any
+//! I/O; `Port` puts either behind one face.
 
 pub mod ethertalk;
 pub mod ltoudp;

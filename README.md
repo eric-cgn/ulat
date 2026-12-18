@@ -19,6 +19,11 @@ library.
 Any Macintosh with at least System 6 and AppleShare 2.0.2 should work with these
 services. The printing is compatible with the LaserWriter 5.2 and later drivers.
 
+The services don't need an AppleTalk router. On a network with a router, they take
+their network number and zone from it. On a network without one, they work the way
+Apple's own nodes do there, in the zone "*". So Mini vMac and ulat-macipd are all it
+takes to put an emulated Mac on the Internet.
+
 The protocols are in the `ulat` library (AARP, DDP, NBP, ZIP, RTMP, ATP, ASP, PAP), for
 other services.
 

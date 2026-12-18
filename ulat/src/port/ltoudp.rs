@@ -2,11 +2,15 @@
 //! port 1954), as Mini vMac and TashRouter use it. Each packet is a 4-byte sender ID
 //! followed by an LLAP frame: destination node, source node, LLAP type, then data.
 //!
-//! The node claims a node number by asking whether anyone has it (LLAP ENQ), learns
-//! its network number and router from the router's RTMP broadcasts, answers NBP
-//! lookups for its names, and sends datagrams with short headers to nodes on its own
-//! network (which works even for a Mac that doesn't know its network number yet) and
-//! with long headers through the router.
+//! The node claims a node number by asking whether anyone has it (LLAP ENQ), answers
+//! NBP lookups for its names, and sends datagrams with short headers to nodes on its
+//! own network (which works even for a Mac that doesn't know its network number yet)
+//! and with long headers through the router.
+//!
+//! A router isn't needed. Until one is heard, the node's network is 0 and its zone
+//! "*", as for any LocalTalk node on a network without a router, and it serves the
+//! Macs there. When a router's RTMP broadcast comes, the node takes the network number
+//! and the router from it.
 //!
 //! Like the EtherTalk node it does no I/O: packets in through `packet_in`, packets to
 //! send onto `out`.
@@ -33,7 +37,8 @@ const AEP_DDP_TYPE: u8 = 4;
 pub struct LtoudpNode {
     /// Our node number, 0 until claimed.
     pub node: u8,
-    /// Our network number, 0 until the router tells us.
+    /// Our network number: 0 until a router tells us, and for good on a network
+    /// without one.
     pub net: u16,
     /// The router's node number on this network.
     pub router: Option<u8>,
@@ -61,8 +66,9 @@ impl LtoudpNode {
                  desired, attempts: 0, next_enq: 0.0, rng }
     }
 
+    /// Ready once the node number is ours, with a router or without one.
     pub fn ready(&self) -> bool {
-        self.node != 0 && self.net != 0
+        self.node != 0
     }
 
     fn frame(&self, dst: u8, typ: u8, data: &[u8]) -> Vec<u8> {
@@ -249,8 +255,8 @@ pub mod testing {
         from([198, 18, 0, 19], 255, ROUTER_NODE, SHORT, &short_ddp(1, 1, 1, &data))
     }
 
-    /// A node that has claimed a node number and heard the router.
-    pub fn ready_node() -> LtoudpNode {
+    /// A node that has claimed a node number, on a network without a router.
+    pub fn routerless_node() -> LtoudpNode {
         let mut n = LtoudpNode::new(ID, Rng::seeded(5));
         let mut out = vec![];
         let mut now = 100.0;
@@ -258,8 +264,14 @@ pub mod testing {
             n.tick(now, &mut out);
             now += 0.3;
         }
-        n.packet_in(&rtmp(), &mut out);
         assert!(n.ready());
+        n
+    }
+
+    /// A node that has claimed a node number and heard the router.
+    pub fn ready_node() -> LtoudpNode {
+        let mut n = routerless_node();
+        n.packet_in(&rtmp(), &mut vec![]);
         n
     }
 
@@ -319,6 +331,36 @@ pub mod testing {
         assert_eq!((f[4], f[5], f[6]), (3, n.node, SHORT), "straight to the Mac, short header");
         let (func, id, t) = nbp::parse(&f[12..]).unwrap();
         assert_eq!((func, id, t[0].net, t[0].node, t[0].socket), (nbp::LKUP_REPLY, 1, NET, n.node, 72));
+    }
+
+    #[test]
+    fn works_without_a_router() {
+        let mut n = routerless_node();
+        assert_eq!((n.net, n.router), (0, None));
+        n.names.register(b"198.18.0.21", b"IPGATEWAY", 72);
+        n.sockets = vec![72];
+        // MacTCP on a network without a router: =:IPGATEWAY@*, broadcast, network 0
+        let lookup = nbp::lookup(1, 0, 3, 172, b"=", b"IPGATEWAY", b"*");
+        let mut out = vec![];
+        n.packet_in(&from(MAC_ID, 255, 3, SHORT, &short_ddp(2, 172, 2, &lookup)), &mut out);
+        assert_eq!(out.len(), 1);
+        let f = &out[0];
+        assert_eq!((f[4], f[5], f[6]), (3, n.node, SHORT));
+        let (func, _, t) = nbp::parse(&f[12..]).unwrap();
+        assert_eq!((func, t[0].net, t[0].node, t[0].socket), (nbp::LKUP_REPLY, 0, n.node, 72));
+        // The Mac's datagrams come up, and replies go straight back
+        let up = n.packet_in(&from(MAC_ID, n.node, 3, SHORT, &short_ddp(72, 72, 22, b"ip")), &mut out);
+        assert!(matches!(up, Some(Up::Ddp(ref d)) if d.src_net == 0 && d.src_node == 3));
+        out.clear();
+        n.send((0, 3, 72), 72, 22, b"ip".to_vec(), &mut out);
+        assert_eq!((out[0][4], out[0][6]), (3, SHORT));
+        // Our own lookups go to everyone here
+        out.clear();
+        n.lookup(b"=", b"IPADDRESS", b"*", 9, &mut out);
+        assert_eq!((out[0][4], out[0][6], out[0][12] >> 4), (255, SHORT, nbp::LKUP));
+        // A router that comes later gives us its network
+        n.packet_in(&rtmp(), &mut out);
+        assert_eq!((n.net, n.router), (NET, Some(ROUTER_NODE)));
     }
 
     #[test]
