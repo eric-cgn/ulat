@@ -16,10 +16,11 @@ ulat-macipd joins AppleTalk on one or both of two kinds of network:
 
 - EtherTalk, as an ordinary node on an Ethernet. An AppleTalk router (TashRouter,
   for example) carries the Macs' traffic to it from other networks. `[gateway]
-  networks` limits which networks it serves; `*` is any.
+  networks` limits which networks it serves; `*` is any. On an Ethernet without a
+  router, it takes an address in the startup range and serves the Macs there.
 - LocalTalk over UDP (LToUDP), as a node on the same network as the Macs. This is
   what Mini vMac uses, and some LocalTalk bridges. The Macs reach ulat-macipd directly,
-  with no router in between. It serves only that network's Macs.
+  with or without a router on the network. It serves only that network's Macs.
 
 On each, it registers the name `<address>:IPGATEWAY`, where the address is the
 uplink's. MacTCP finds the gateway by that name and takes the gateway's IP address
@@ -82,6 +83,12 @@ as the user appletalk (548), whose state folder it must be.
 
 On each Mac, open the MacTCP control panel, choose LocalTalk, click More, and choose
 how to get an address.
+
+For Mini vMac, ulat-macipd is the only thing needed beside the emulator. There is no
+AppleTalk router to run, and MacTCP works as it's installed: on LocalTalk, with its
+address from the server. Set `ltoudp` to the interface Mini vMac's LocalTalk is on,
+give the Macs addresses with `[server] source = pool`, and give them a name server with
+`[uplink] dns`.
 
 ## Building
 

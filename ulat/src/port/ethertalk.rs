@@ -8,6 +8,11 @@
 //! broadcasts, and answers NBP lookups and AEP echoes. Datagrams for other networks
 //! go to the router.
 //!
+//! A router isn't needed. If none answers GetNetInfo, the node claims an address in
+//! the startup range and serves the zone "*", as Phase 2 nodes do on a network without
+//! a router. If a router's RTMP broadcast comes later, the node asks it for the
+//! network and moves to an address in the network's range.
+//!
 //! It does no I/O: frames come in through `frame_in`, and the frames it wants sent
 //! are pushed onto `out`. `Link` (in `stack`) joins it to a packet socket.
 
@@ -37,6 +42,7 @@ pub const STARTUP_RANGE: (u16, u16) = (0xff00, 0xfffe);
 pub const PROBES: u32 = 10; // AARP: ten probes, a fifth of a second apart
 const PROBE_INTERVAL: f64 = 0.2;
 const GETNETINFO_RETRY: f64 = 2.0;
+const GETNETINFO_TRIES: u32 = 3; // unanswered, the network has no router
 const AARP_LIFETIME: f64 = 600.0;
 const AARP_RETRY: f64 = 1.0;
 const AARP_TRIES: u32 = 5;
@@ -78,11 +84,16 @@ pub struct EtherTalkNode {
     /// time, so Macs that looked us up before a restart still find us.
     pub preferred: Option<(u16, u8)>,
     tentative: (u16, u8),
+    getnetinfo_sent: u32,
     probes_sent: u32,
     next_send: f64,
     amt: HashMap<(u16, u8), (Mac, f64)>, // AARP's table: address -> (MAC, valid until)
     held: HashMap<(u16, u8), Held>,
     rng: Rng,
+}
+
+fn in_startup_range(net: u16) -> bool {
+    STARTUP_RANGE.0 <= net && net <= STARTUP_RANGE.1
 }
 
 fn at_addr(net: u16, node: u8) -> [u8; 4] {
@@ -109,7 +120,7 @@ impl EtherTalkNode {
         let net = rng.range(STARTUP_RANGE.0 as u32, STARTUP_RANGE.1 as u32) as u16;
         let node = rng.range(1, 253) as u8;
         EtherTalkNode { mac, state: State::Startup, net, node, range: None, zone: vec![], router: None,
-               names: Names::default(), sockets: vec![], local_only: false, ethertypes: vec![], preferred: None, tentative: (0, 0), probes_sent: 0, next_send: 0.0, amt: HashMap::new(),
+               names: Names::default(), sockets: vec![], local_only: false, ethertypes: vec![], preferred: None, tentative: (0, 0), getnetinfo_sent: 0, probes_sent: 0, next_send: 0.0, amt: HashMap::new(),
                held: HashMap::new(), rng }
     }
 
@@ -168,9 +179,17 @@ impl EtherTalkNode {
 
     pub fn tick(&mut self, now: f64, out: &mut Vec<Vec<u8>>) {
         match self.state {
+            State::Startup if now >= self.next_send && self.getnetinfo_sent >= GETNETINFO_TRIES => {
+                // No router answered: an address in the startup range, in the zone "*"
+                self.range = Some(STARTUP_RANGE);
+                self.zone = b"*".to_vec();
+                crate::info!("EtherTalk: no router, so the startup range");
+                self.pick_address();
+            }
             State::Startup if now >= self.next_send => {
                 // GetNetInfo, from our provisional address to any router on the cable
                 self.send((0, 255, ZIP_SOCKET), ZIP_SOCKET, ZIP_DDP_TYPE, vec![ZIP_GETNETINFO, 0, 0, 0, 0, 0, 0], out);
+                self.getnetinfo_sent += 1;
                 self.next_send = now + GETNETINFO_RETRY;
             }
             State::Probing if now >= self.next_send => {
@@ -207,15 +226,22 @@ impl EtherTalkNode {
         }
     }
 
-    /// Ask a zone ("*" for ours) who has a name, through the router. On an
-    /// extended network a lookup in our own zone must name it, not "*" (Inside
-    /// AppleTalk, NBP).
+    /// Ask a zone ("*" for ours) who has a name: through the router if there is one,
+    /// else on this network. On an extended network a lookup in our own zone must name
+    /// it, not "*" (Inside AppleTalk, NBP).
     pub fn lookup(&mut self, object: &[u8], typ: &[u8], zone: &[u8], id: u8, out: &mut Vec<Vec<u8>>) {
-        let Some((rnet, rnode, _)) = self.router else { return };
         let zone = if zone == b"*" && !self.zone.is_empty() { self.zone.clone() } else { zone.to_vec() };
         let t = nbp::Tuple { net: self.net, node: self.node, socket: nbp::SOCKET, object: object.to_vec(),
                              typ: typ.to_vec(), zone };
-        self.send((rnet, rnode, nbp::SOCKET), nbp::SOCKET, nbp::DDP_TYPE, nbp::build(nbp::BRRQ, id, &[t]), out);
+        match self.router {
+            Some((rnet, rnode, _)) => {
+                self.send((rnet, rnode, nbp::SOCKET), nbp::SOCKET, nbp::DDP_TYPE, nbp::build(nbp::BRRQ, id, &[t]), out)
+            }
+            None if self.state == State::Ready => {
+                self.send((0, 255, nbp::SOCKET), nbp::SOCKET, nbp::DDP_TYPE, nbp::build(nbp::LKUP, id, &[t]), out)
+            }
+            None => {}
+        }
     }
 
     /// Answer a lookup ourselves, as having a name.
@@ -291,6 +317,17 @@ impl EtherTalkNode {
         let for_us = (d.dst_node == self.node && (d.dst_net == 0 || d.dst_net == self.net))
             || (d.dst_node == 255 && (d.dst_net == 0 || self.local(d.dst_net) || self.state == State::Startup));
         if !for_us {
+            return None;
+        }
+        if d.dst_socket == RTMP_SOCKET && d.ddp_type == RTMP_DDP_TYPE && self.router.is_none()
+            && self.state != State::Startup && self.range == Some(STARTUP_RANGE) && !in_startup_range(d.src_net) {
+            // A router has come to a network we found without one: ask it for the network
+            crate::info!("EtherTalk: router {}.{} heard, so asking it for the network", d.src_net, d.src_node);
+            self.state = State::Startup;
+            self.range = None;
+            self.zone.clear();
+            self.getnetinfo_sent = 0;
+            self.next_send = 0.0;
             return None;
         }
         match d.dst_socket {
@@ -442,6 +479,77 @@ pub mod testing {
                                                      (n.net, n.node)));
         }
         assert_eq!((n.state, n.net), (State::Ready, NET));
+    }
+
+    /// A node on a network without a router: GetNetInfo went unanswered.
+    pub fn routerless_node() -> (EtherTalkNode, f64) {
+        let mut n = EtherTalkNode::new(OUR_MAC, Rng::seeded(7));
+        let mut out = vec![];
+        let mut now = 100.0;
+        for _ in 0..GETNETINFO_TRIES {
+            n.tick(now, &mut out);
+            now += GETNETINFO_RETRY;
+        }
+        assert_eq!(out.len(), GETNETINFO_TRIES as usize);
+        n.tick(now, &mut out);
+        assert_eq!((n.state, n.zone.as_slice()), (State::Probing, &b"*"[..]));
+        for _ in 0..=PROBES {
+            now += 0.25;
+            n.tick(now, &mut out);
+        }
+        assert!(n.ready());
+        (n, now)
+    }
+
+    #[test]
+    fn works_without_a_router() {
+        let (mut n, now) = routerless_node();
+        assert!(in_startup_range(n.net) && n.router.is_none());
+        n.names.register(b"198.18.0.21", b"IPGATEWAY", 72);
+        n.sockets = vec![72];
+        let mac = [2, 0, 0, 0, 0, 0x33];
+        let mac_addr = (0xff42, 9);
+        // A Mac here, also in the startup range, looks for =:IPGATEWAY@* on the cable
+        let lookup = nbp::lookup(5, mac_addr.0, mac_addr.1, 253, b"=", b"IPGATEWAY", b"*");
+        let q = Datagram { hops: 0, dst_net: 0, src_net: mac_addr.0, dst_node: 255, src_node: mac_addr.1,
+                           dst_socket: 2, src_socket: 253, ddp_type: 2, data: lookup };
+        let mut out = vec![];
+        n.frame_in(&appletalk(&ether::APPLETALK_BROADCAST, &mac, &q), now, &mut out);
+        let (dst, d) = ddp_out(&out[0]);
+        assert_eq!((dst, d.dst_net, d.dst_node, d.dst_socket), (mac, mac_addr.0, mac_addr.1, 253));
+        let (func, _, t) = nbp::parse(&d.data).unwrap();
+        assert_eq!((func, t[0].net, t[0].node, t[0].socket), (nbp::LKUP_REPLY, n.net, n.node, 72));
+        // The Mac's datagrams come up
+        let node = n.node;
+        let ip = Datagram { hops: 0, dst_net: n.net, src_net: mac_addr.0, dst_node: node, src_node: mac_addr.1,
+                            dst_socket: 72, src_socket: 72, ddp_type: 22, data: b"ip".to_vec() };
+        assert!(matches!(n.frame_in(&appletalk(&OUR_MAC, &mac, &ip), now, &mut out), Some(Up::Ddp(_))));
+        // Our own lookups go to everyone on the cable
+        out.clear();
+        n.lookup(b"=", b"IPADDRESS", b"*", 9, &mut out);
+        let (dst, d) = ddp_out(&out[0]);
+        assert_eq!((dst, d.dst_node, d.data[0] >> 4), (ether::APPLETALK_BROADCAST, 255, nbp::LKUP));
+    }
+
+    #[test]
+    fn moves_to_a_router_that_comes_later() {
+        let (mut n, mut now) = routerless_node();
+        let rtmp = Datagram { hops: 0, dst_net: 0, src_net: ROUTER.0, dst_node: 255, src_node: ROUTER.1,
+                              dst_socket: RTMP_SOCKET, src_socket: RTMP_SOCKET, ddp_type: RTMP_DDP_TYPE,
+                              data: vec![0x65, 0x90, 8, 97] };
+        let mut out = vec![];
+        n.frame_in(&appletalk(&ether::APPLETALK_BROADCAST, &ROUTER_MAC, &rtmp), now, &mut out);
+        assert_eq!(n.state, State::Startup);
+        n.tick(now, &mut out);
+        let (_, d) = ddp_out(&out[0]);
+        assert_eq!((d.dst_socket, d.data[0]), (ZIP_SOCKET, ZIP_GETNETINFO));
+        n.frame_in(&getnetinfo_reply(), now, &mut out);
+        for _ in 0..=PROBES {
+            now += 0.25;
+            n.tick(now, &mut out);
+        }
+        assert_eq!((n.state, n.net, n.zone.as_slice()), (State::Ready, NET, ZONE));
+        assert_eq!(n.router, Some((ROUTER.0, ROUTER.1, ROUTER_MAC)));
     }
 
     #[test]

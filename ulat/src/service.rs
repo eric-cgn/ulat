@@ -98,6 +98,9 @@ pub struct Runtime {
     start: Instant,
     nbp_id: u8,
     announced: Vec<bool>,
+    /// Each link's address when last saved: a node that moves to a router's network
+    /// after starting without one is logged and saved again.
+    addresses: Vec<(u16, u8)>,
     state: Option<PathBuf>,
     /// The names last registered: a service whose names change (a printer that comes or
     /// goes) has them registered again.
@@ -107,7 +110,7 @@ pub struct Runtime {
 impl Runtime {
     pub fn new(links: Vec<Link>) -> Runtime {
         let n = links.len();
-        Runtime { links, start: Instant::now(), nbp_id: 0, announced: vec![false; n], state: None, registered: vec![] }
+        Runtime { links, start: Instant::now(), nbp_id: 0, announced: vec![false; n], addresses: vec![(0, 0); n], state: None, registered: vec![] }
     }
 
     /// Keep each link's address in `dir`/addresses, and start from it next time, so Macs
@@ -175,8 +178,15 @@ impl Runtime {
             }
         }
         for i in 0..self.links.len() {
+            if self.links[i].port.ready() && self.announced[i] && self.links[i].port.address() != self.addresses[i] {
+                self.addresses[i] = self.links[i].port.address();
+                let l = &self.links[i];
+                crate::info!("{}: {}", l.name, l.describe());
+                self.save_addresses();
+            }
             if self.links[i].port.ready() && !self.announced[i] {
                 self.announced[i] = true;
+                self.addresses[i] = self.links[i].port.address();
                 let names = service.names();
                 self.registered = names.clone();
                 let l = &mut self.links[i];

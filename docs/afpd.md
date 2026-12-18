@@ -111,7 +111,8 @@ none free.
 By default the server answers any Mac that can reach it, through routers too. With
 `local_only = yes` under `[server]` it answers only Macs on the network of the link
 a request arrives on: on EtherTalk the network range the node learned from the
-router (ZIP GetNetInfo), on LToUDP the network number it heard in RTMP. It ignores
+router (ZIP GetNetInfo), on LToUDP the network number it heard in RTMP. On a network
+without a router, that is the startup range on EtherTalk and network 0 on LToUDP. It ignores
 NBP lookups whose asker is on another network (so it isn't in other networks'
 Choosers) and ASP/ATP datagrams that a router forwarded (any hop count, or a source
 network outside the range).
