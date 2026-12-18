@@ -52,8 +52,7 @@ pub const COMMON: &[(&str, &[&str])] = &[
     ("daemon", &["state", "pidfile"]),
     ("log", &["level", "file", "timestamps"]),
     ("status", &["listen", "user", "password"]),
-    // ethertalk_mac is ethertalk_macaddr's earlier name, still read
-    ("appletalk", &["ethertalk", "ethertalk_macaddr", "ethertalk_mac", "ltoudp", "ltoudp_ttl"]),
+    ("appletalk", &["ethertalk", "ethertalk_macaddr", "ltoudp", "ltoudp_ttl"]),
 ];
 
 /// How the tool was started.
@@ -141,10 +140,6 @@ pub fn start(t: &Tool) -> Started {
     let mut known: Vec<(&str, &[&str])> = COMMON.to_vec();
     known.extend_from_slice(t.sections);
     conf.check(&known).unwrap_or_else(|e| fail(&format!("{}: {}", config, e)));
-    let a = conf.section("appletalk");
-    if a.get("ethertalk_macaddr").is_some() && a.get("ethertalk_mac").is_some() {
-        fail(&format!("{}: [appletalk] has ethertalk_macaddr and ethertalk_mac, its earlier name: keep one", config));
-    }
     let lg = conf.section("log");
     let level = match lg.get("level") {
         Some(l) => Level::parse(l).unwrap_or_else(|| fail(&format!("{}: [log] level is error, warn, info or debug", config))),
@@ -219,7 +214,7 @@ impl Started {
         let a = self.conf.section("appletalk");
         let mut links = vec![];
         if let Some(i) = a.get("ethertalk") {
-            let mac = a.get("ethertalk_macaddr").or_else(|| a.get("ethertalk_mac")).map(|m| link::parse_mac(m)
+            let mac = a.get("ethertalk_macaddr").map(|m| link::parse_mac(m)
                 .unwrap_or_else(|| fail(&format!("[appletalk] ethertalk_macaddr \"{}\" isn't a MAC address", m))));
             links.push(Link::ethertalk(i, mac).unwrap_or_else(|e| fail(&format!("EtherTalk on {} (needs CAP_NET_RAW): {}", i, e))));
         }

@@ -168,7 +168,7 @@ impl Config {
         if c.ethertalk.is_none() && c.ltoudp.is_none() {
             return Err("[appletalk] needs ethertalk = IF or ltoudp = IF (or both)".into());
         }
-        if a.get("ethertalk_macaddr").is_some() || a.get("ethertalk_mac").is_some() {
+        if a.get("ethertalk_macaddr").is_some() {
             return Err("[appletalk] ethertalk_macaddr: the MacIP gateway's EtherTalk node is its interface".into());
         }
         Ok(c)
