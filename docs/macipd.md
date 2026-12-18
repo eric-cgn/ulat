@@ -20,7 +20,8 @@ ulat-macipd joins AppleTalk on one or both of two kinds of network:
   router, it takes an address in the startup range and serves the Macs there.
 - LocalTalk over UDP (LToUDP), as a node on the same network as the Macs. This is
   what Mini vMac uses, and some LocalTalk bridges. The Macs reach ulat-macipd directly,
-  with or without a router on the network. It serves only that network's Macs.
+  with or without a router on the network. It serves only that network's Macs, and
+  it answers name lookups only from them, so Macs on other networks don't see it.
 
 On each, it registers the name `<address>:IPGATEWAY`, where the address is the
 uplink's. MacTCP finds the gateway by that name and takes the gateway's IP address
