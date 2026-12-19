@@ -17,8 +17,8 @@
 //!                user = admin       and, with a password, behind HTTP Basic auth
 //!                password = ...
 //!     [appletalk] ethertalk = IF    an EtherTalk node on this interface
-//!                ethertalk_mac = MAC  with a hardware address of its own (on an
-//!                                   interface shared with a router on this machine)
+//!                ethertalk_macaddr = MAC  with a hardware address of its own (when
+//!                                   other AppleTalk nodes share the interface)
 //!                ltoudp = IF        a LocalTalk node on LToUDP from this interface
 //!                ltoudp_ttl = 1     LToUDP's multicast TTL
 //!
@@ -52,7 +52,7 @@ pub const COMMON: &[(&str, &[&str])] = &[
     ("daemon", &["state", "pidfile"]),
     ("log", &["level", "file", "timestamps"]),
     ("status", &["listen", "user", "password"]),
-    ("appletalk", &["ethertalk", "ethertalk_mac", "ltoudp", "ltoudp_ttl"]),
+    ("appletalk", &["ethertalk", "ethertalk_macaddr", "ltoudp", "ltoudp_ttl"]),
 ];
 
 /// How the tool was started.
@@ -214,8 +214,8 @@ impl Started {
         let a = self.conf.section("appletalk");
         let mut links = vec![];
         if let Some(i) = a.get("ethertalk") {
-            let mac = a.get("ethertalk_mac").map(|m| link::parse_mac(m)
-                .unwrap_or_else(|| fail(&format!("[appletalk] ethertalk_mac \"{}\" isn't a MAC address", m))));
+            let mac = a.get("ethertalk_macaddr").map(|m| link::parse_mac(m)
+                .unwrap_or_else(|| fail(&format!("[appletalk] ethertalk_macaddr \"{}\" isn't a MAC address", m))));
             links.push(Link::ethertalk(i, mac).unwrap_or_else(|e| fail(&format!("EtherTalk on {} (needs CAP_NET_RAW): {}", i, e))));
         }
         if let Some(i) = a.get("ltoudp") {
