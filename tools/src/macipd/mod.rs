@@ -600,6 +600,8 @@ pub fn main() {
             let mut n = LtoudpNode::new(*on, Rng::from_os());
             n.preferred = leases.ltoudp;
             n.sockets.push(gateway::SOCKET);
+            // The gateway serves only this network's Macs, so only they find its name
+            n.local_only = true;
             n
         }),
         gateway,

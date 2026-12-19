@@ -42,6 +42,7 @@ fn ethertalk() -> (Daemon, f64) {
 fn localtalk() -> Daemon {
     let mut lt = ulat::port::ltoudp::testing::ready_node();
     lt.sockets.push(gateway::SOCKET);
+    lt.local_only = true;
     let mut d = Daemon { et: None, lt: Some(lt), gateway: gateway(), shared: false, rng: Rng::seeded(3), nbp_id: 0 };
     d.set_name("198.18.0.21");
     d
@@ -328,6 +329,22 @@ fn an_address_nobody_has_claimed_is_found_by_name() {
     let n = d.lt.as_ref().unwrap().node;
     let acts = d.ltoudp_packet(&from(MAC_ID, n, MAC_NODE, 1, &short_ddp(2, 2, 2, &answer)), 1.2);
     assert!(acts.contains(&Act::NeighbourAdd(manual, OUR_MAC)));
+}
+
+#[test]
+fn over_ltoudp_only_this_networks_macs_find_the_gateway() {
+    let mut d = localtalk();
+    // A Mac here finds it
+    let here = nbp::lookup(4, 0, MAC_NODE, 172, b"=", b"IPGATEWAY", b"*");
+    let acts = d.ltoudp_packet(&from(MAC_ID, 255, MAC_NODE, 1, &short_ddp(2, 172, 2, &here)), 1.0);
+    assert_eq!(lt(&acts).len(), 1);
+    // A Mac on another network, its lookup brought in by the router, doesn't
+    let there = nbp::lookup(5, 3000, 9, 253, b"=", b"IPGATEWAY", b"*");
+    let routed = Datagram { hops: 1, dst_net: LT_NET, src_net: 3000, dst_node: 255, src_node: 9, dst_socket: 2,
+                            src_socket: 2, ddp_type: 2, data: there };
+    let router = ulat::port::ltoudp::testing::ROUTER_NODE;
+    let acts = d.ltoudp_packet(&from([198, 18, 0, 19], 255, router, 2, &ddp::build(&routed)), 1.1);
+    assert!(lt(&acts).is_empty(), "no answer across the router");
 }
 
 #[test]
