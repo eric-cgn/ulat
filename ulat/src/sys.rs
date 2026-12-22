@@ -20,15 +20,19 @@ const SOL_PACKET: i32 = 263;
 const PACKET_ADD_MEMBERSHIP: i32 = 1;
 const PACKET_AUXDATA: i32 = 8;
 const TP_STATUS_CSUMNOTREADY: u32 = 8;
+const TP_STATUS_CSUM_VALID: u32 = 0x80;
 const PACKET_MR_ALLMULTI: u16 = 2;
 const PACKET_OUTGOING: u8 = 4;
 const SIOCGIFINDEX: u64 = 0x8933;
 const SIOCGIFHWADDR: u64 = 0x8927;
 const SIOCGIFADDR: u64 = 0x8915;
 const SIOCGIFNETMASK: u64 = 0x891b;
+const SIOCGIFMTU: u64 = 0x8921;
 const IPPROTO_IP: i32 = 0;
 const IP_MULTICAST_IF: i32 = 32;
 const POLLIN: i16 = 1;
+const MSG_PEEK: i32 = 0x02;
+const MSG_TRUNC: i32 = 0x20;
 const MSG_DONTWAIT: i32 = 0x40;
 const ENODEV: i32 = 19;
 
@@ -106,11 +110,12 @@ fn ip(b: &[u8]) -> Ip {
     [b[0], b[1], b[2], b[3]]
 }
 
-/// A network interface: its index, hardware address and IPv4 address, if any.
+/// A network interface: its index, hardware address, MTU and IPv4 address, if any.
 pub struct Interface {
     pub name: String,
     pub index: i32,
     pub mac: Mac,
+    pub mtu: usize,
     pub ip: Option<Ip>,
     pub netmask: Option<Ip>,
 }
@@ -127,8 +132,11 @@ impl Interface {
         let address = check(unsafe { ioctl(fd, SIOCGIFADDR, a.as_mut_ptr()) }).ok().map(|_| ip(&a[20..24]));
         let mut m = ifreq(name)?;
         let netmask = check(unsafe { ioctl(fd, SIOCGIFNETMASK, m.as_mut_ptr()) }).ok().map(|_| ip(&m[20..24]));
+        let mut u = ifreq(name)?;
+        let mtu = check(unsafe { ioctl(fd, SIOCGIFMTU, u.as_mut_ptr()) })
+            .map(|_| i32::from_ne_bytes([u[16], u[17], u[18], u[19]]) as usize).unwrap_or(1500);
         unsafe { close(fd) };
-        Ok(Interface { name: name.to_string(), index: index?, mac: mac?, ip: address, netmask })
+        Ok(Interface { name: name.to_string(), index: index?, mac: mac?, mtu, ip: address, netmask })
     }
 
     /// The interface once it exists and, if `address`, has an IPv4 address (or ten
@@ -209,6 +217,8 @@ pub struct Received {
     /// Its TCP or UDP checksum is still to be filled in (checksum offload: a frame from
     /// this machine, or from another on the same host).
     pub checksum_pending: bool,
+    /// The kernel or the network card has already checked its TCP or UDP checksum.
+    pub checksum_valid: bool,
 }
 
 /// Every frame on an interface, both ways, and a way to send frames onto it.
@@ -242,9 +252,20 @@ impl PacketSocket {
         self.hear_outgoing_except = Some(mac);
     }
 
-    /// The next frame, both ways; None if there is none waiting.
+    /// The next frame, both ways, whole; None if there is none waiting. A frame can be
+    /// far longer than the interface's MTU: the kernel merges TCP segments (GRO), and
+    /// this machine's own may not be split yet (GSO).
     pub fn receive(&self) -> io::Result<Option<Received>> {
-        let mut buf = vec![0u8; 2048];
+        // Its length first, without taking it
+        let mut none = IoVec { base: std::ptr::null_mut(), len: 0 };
+        let mut peek = MsgHdr { name: std::ptr::null_mut(), namelen: 0, iov: &mut none, iovlen: 1,
+                                control: std::ptr::null_mut(), controllen: 0, flags: 0 };
+        let n = unsafe { recvmsg(self.fd, &mut peek, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT) };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            return if e.kind() == io::ErrorKind::WouldBlock { Ok(None) } else { Err(e) };
+        }
+        let mut buf = vec![0u8; n as usize];
         let mut sll = SockaddrLl::default();
         let mut control = [0u64; 8]; // room for one tpacket_auxdata message
         let mut iov = IoVec { base: buf.as_mut_ptr() as *mut c_void, len: buf.len() };
@@ -259,7 +280,7 @@ impl PacketSocket {
         buf.truncate(n as usize);
         // Control messages: length (8 bytes), level, type, then the data
         let c: Vec<u8> = control.iter().flat_map(|w| w.to_ne_bytes()).collect();
-        let mut checksum_pending = false;
+        let (mut checksum_pending, mut checksum_valid) = (false, false);
         let mut i = 0;
         while i + 16 <= msg.controllen.min(c.len()) {
             let len = usize::from_ne_bytes(c[i..i + 8].try_into().unwrap());
@@ -268,13 +289,14 @@ impl PacketSocket {
             if level == SOL_PACKET && kind == PACKET_AUXDATA && i + 20 <= c.len() {
                 let status = u32::from_ne_bytes(c[i + 16..i + 20].try_into().unwrap());
                 checksum_pending = status & TP_STATUS_CSUMNOTREADY != 0;
+                checksum_valid = status & TP_STATUS_CSUM_VALID != 0;
             }
             if len < 16 {
                 break;
             }
             i += (len + 7) & !7;
         }
-        Ok(Some(Received { frame: buf, outgoing: sll.pkttype == PACKET_OUTGOING, checksum_pending }))
+        Ok(Some(Received { frame: buf, outgoing: sll.pkttype == PACKET_OUTGOING, checksum_pending, checksum_valid }))
     }
 
     /// The next frame that came in from elsewhere (see `hear_outgoing_except`); None if
@@ -307,5 +329,39 @@ impl PacketSocket {
 impl Drop for PacketSocket {
     fn drop(&mut self) {
         unsafe { close(self.fd) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A frame longer than the interface's MTU, as GRO and GSO make them, comes back
+    /// whole. It needs CAP_NET_RAW (the image build has it); without it, there's
+    /// nothing to test.
+    #[test]
+    fn a_long_frame_is_read_whole() {
+        let Ok(lo) = Interface::find("lo") else { return };
+        let s = match PacketSocket::open(&lo) {
+            Ok(s) => s,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("packet socket on lo: {}", e),
+        };
+        let mut f = vec![0u8; 12];
+        f.extend_from_slice(&[0x88, 0xb5]); // the EtherType for local experiments
+        f.extend((0..40_000).map(|n| (n % 251) as u8));
+        s.send(&f).unwrap();
+        // The loopback hands it straight back; anything else on lo is skipped
+        for _ in 0..50 {
+            wait(&[s.fd], 100).unwrap();
+            while let Some(r) = s.receive().unwrap() {
+                if r.frame.get(12..14) == Some(&[0x88, 0xb5][..]) {
+                    assert_eq!(r.frame.len(), f.len());
+                    assert_eq!(r.frame, f);
+                    return;
+                }
+            }
+        }
+        panic!("the frame never came back");
     }
 }

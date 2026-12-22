@@ -39,6 +39,13 @@ The Macs can also reach the machine ulat-macipd runs on. Packets for its own add
 handed to its network stack directly, and ulat-macipd adds a neighbour (ARP) entry for each
 Mac so the replies find their way back.
 
+ulat-macipd also adds a routing rule for each Mac. The rule drops the Mac's packets that
+come in on the uplink before the kernel routes them, because ulat-macipd carries those
+itself. Without it, a machine with forwarding turned on would send each one back out to
+ulat-macipd, and the Mac would get it twice. On a bridge in hairpin mode, such as Docker
+Desktop's, the packet would go around until its TTL ran out. A Docker container takes
+its forwarding setting from the host, so forwarding is usually on there.
+
 ## Addresses
 
 MacTCP has three ways to get an address, and each has a section in the settings file.
@@ -101,8 +108,22 @@ back.
 
 - DDP socket 72. IP travels in DDP type 22. Configuration requests use ATP, including
   exactly-once requests.
-- IP packets bigger than DDP's 586 bytes are split into fragments. If a packet must
+- The kernel can hand ulat-macipd TCP segments merged into one packet far bigger than
+  the uplink's MTU, up to 64 KB or more. It merges segments as they arrive (GRO), and
+  this machine's own may not be split yet (GSO). ulat-macipd reads each packet whole
+  and splits a merged segment again into segments that fit in DDP and in the Mac's
+  MSS. Merged packets of other kinds can't be split again, because nothing in them
+  says where each one ended, so ulat-macipd drops them.
+- Other IP packets bigger than DDP's 586 bytes are split into fragments. If a packet must
   not be fragmented, the sender gets an ICMP "fragmentation needed" message instead.
+- MacTCP checks every TCP and UDP checksum. When the kernel has left a packet's
+  checksum for the network card to fill in, or says it has already checked it,
+  ulat-macipd writes the checksum before the packet goes to a Mac. Docker Desktop, for
+  one, marks packets from its NAT as checked without ever filling in their checksums.
+- A bridge port in hairpin mode, as Docker Desktop sets them, sends every frame
+  ulat-macipd sends back to it. ulat-macipd ignores frames from its own MAC and LToUDP
+  packets with its own sender ID. A capture on its interface shows each frame twice,
+  but the Macs get one.
 - When a server closes a connection first, MacTCP acknowledges the server's FIN and, a
   millisecond or so later, sends its own FIN carrying the same acknowledgement. Some
   servers (CDN edges such as Fastly's) discard a FIN that arrives right behind that ACK,

@@ -182,6 +182,78 @@ fn a_mac_reaches_this_machine() {
     assert_eq!((dg.dst_node, dg.ddp_type, dg.data), (MAC_NODE, gateway::DDP_TYPE, answer));
 }
 
+/// What the Mac gets of an IP packet from the uplink, as the packet socket hands it over.
+fn to_the_mac(d: &mut Daemon, packet: &[u8], checksum_pending: bool, checksum_valid: bool, now: f64) -> Vec<Vec<u8>> {
+    let frame = ether::ether2(&OUR_MAC, &ROUTER_ETH, ether::ETHERTYPE_IPV4, packet);
+    let r = ulat::sys::Received { frame, outgoing: false, checksum_pending, checksum_valid };
+    et(&d.received(r, now)).iter().map(|f| ddp_out(f).1.data).collect()
+}
+
+fn checksum_adds_up(p: &[u8]) -> bool {
+    let mut again = p.to_vec();
+    ip::finish_checksum(&mut again);
+    again == p
+}
+
+/// The 2,610-byte segment that reached a Mac cut down to 1,994 bytes: the kernel
+/// merged it from two (GRO) and left its checksum to be done.
+#[test]
+fn a_merged_tcp_segment_reaches_the_mac_whole() {
+    use super::fin::tests::tcp;
+    let (mut d, now) = ethertalk();
+    lease(&mut d, now);
+    let data: Vec<u8> = (0..2609).map(|n| (n % 251) as u8).collect();
+    let mut merged = tcp(WEB, 80, LEASED, 1265, 1000, 124, 0x18, &data);
+    merged[36..38].copy_from_slice(&[0xf5, 0xb9]); // the partial sum offload leaves
+    let segments = to_the_mac(&mut d, &merged, true, false, now);
+    assert_eq!(segments.len(), 5, "536 bytes of data each, the MSS, and the rest");
+    let mut joined = vec![];
+    for (n, s) in segments.iter().enumerate() {
+        assert!(s.len() <= ddp::MAX_DATA);
+        assert!(checksum_adds_up(s), "segment {} has a good checksum", n);
+        assert_eq!(u32::from_be_bytes([s[24], s[25], s[26], s[27]]), 1000 + 536 * n as u32);
+        joined.extend_from_slice(&s[40..]);
+    }
+    assert_eq!(joined, data);
+}
+
+/// Docker Desktop passes on small packets from its NAT marked as checked, with a TCP
+/// checksum nobody filled in.
+#[test]
+fn a_checksum_the_kernel_vouches_for_is_written() {
+    use super::fin::tests::tcp;
+    let (mut d, now) = ethertalk();
+    lease(&mut d, now);
+    let mut ack = tcp(WEB, 80, LEASED, 1265, 1000, 124, 0x10, b"");
+    let good = ack.clone();
+    ack[36..38].copy_from_slice(&[0x32, 0x71]);
+    assert_eq!(to_the_mac(&mut d, &ack, false, true, now), vec![good.clone()], "checked by the kernel");
+    assert_eq!(to_the_mac(&mut d, &ack, true, false, now), vec![good], "left for the card");
+    assert_eq!(to_the_mac(&mut d, &ack, false, false, now), vec![ack.clone()], "unchecked: left for the Mac to catch");
+}
+
+/// Merged UDP doesn't say where each datagram ended, so it can't be split again.
+#[test]
+fn merged_udp_isnt_passed_on() {
+    let (mut d, now) = ethertalk();
+    lease(&mut d, now);
+    assert!(to_the_mac(&mut d, &ip_packet(&WEB, &LEASED, &[b'u'; 3000]), true, false, now).is_empty());
+    assert!(to_the_mac(&mut d, &ip_packet(&WEB, &LEASED, &[b'u'; 1400]), true, false, now).len() > 1,
+            "one that fits the uplink is a datagram of its own, sent in fragments");
+}
+
+/// A bridge port in hairpin mode sends back what we send: a reply from this machine
+/// reaches the Mac once.
+#[test]
+fn our_own_frames_coming_back_are_not_carried() {
+    let (mut d, now) = ethertalk();
+    lease(&mut d, now);
+    let answer = ether::ether2(&OUR_MAC, &OUR_MAC, ether::ETHERTYPE_IPV4,
+                               &ip_packet(&LOCAL_IP, &LEASED, b"HTTP/1.0 200 OK\r\n\r\n"));
+    assert_eq!(et(&d.uplink_frame(&answer, true, now)).len(), 1);
+    assert!(d.uplink_frame(&answer, false, now).is_empty());
+}
+
 #[test]
 fn a_restarted_gateway_asks_dhcp_for_the_address_in_use() {
     let (mut d, now) = ethertalk();

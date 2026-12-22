@@ -32,6 +32,15 @@ pub fn header_len(p: &[u8]) -> usize {
     ((p[0] & 0x0f) as usize) * 4
 }
 
+/// The length the header gives, at most what's there. A merged TCP packet longer than
+/// 64K (BIG TCP) can't say its length and gives 0; it is all there is.
+pub fn total_len(p: &[u8]) -> usize {
+    match u16::from_be_bytes([p[2], p[3]]) as usize {
+        0 if p.len() > 0xffff => p.len(),
+        n => n.min(p.len()),
+    }
+}
+
 /// (source, destination) of a sane IPv4 packet.
 pub fn addresses(p: &[u8]) -> Option<(Ip, Ip)> {
     if p.len() < 20 || p[0] >> 4 != 4 || header_len(p) < 20 {
@@ -110,13 +119,14 @@ pub fn finish_checksum(p: &mut [u8]) {
         return;
     }
     let h = header_len(p);
-    let total = (u16::from_be_bytes([p[2], p[3]]) as usize).min(p.len());
+    let total = total_len(p);
     let (proto, at) = match p[9] {
         6 => (6u8, 16),
         17 => (17u8, 6),
         _ => return,
     };
-    if total < h + at + 2 {
+    // No checksum covers more than 64K: such a packet is split before it goes anywhere
+    if total < h + at + 2 || total - h > 0xffff {
         return;
     }
     let seg_len = total - h;
@@ -141,7 +151,7 @@ pub fn clamp_mss(p: &mut [u8], max: u16) -> bool {
         return false;
     }
     let h = header_len(p);
-    let total = (u16::from_be_bytes([p[2], p[3]]) as usize).min(p.len());
+    let total = total_len(p);
     if total < h + 20 || p[h + 13] & 0x02 == 0 {
         return false;
     }
@@ -168,15 +178,15 @@ pub fn clamp_mss(p: &mut [u8], max: u16) -> bool {
 
 /// Split a TCP packet into segments of at most `mtu` bytes, each carrying at most
 /// `mss` bytes of data. Linux hands a packet socket TCP segments merged into one
-/// (GRO), even across a bridge; they have to be split again before they go
-/// anywhere smaller, and no bigger than the Mac said it takes. Empty if it isn't
-/// TCP, or is a fragment.
+/// (GRO), even across a bridge, and this machine's own before they're split (GSO), up
+/// to 64K or more; they have to be split again before they go anywhere smaller, and
+/// no bigger than the Mac said it takes. Empty if it isn't TCP, or is a fragment.
 pub fn split_tcp(p: &[u8], mtu: usize, mss: usize) -> Vec<Vec<u8>> {
     if addresses(p).is_none() || p[9] != 6 || u16::from_be_bytes([p[6], p[7]]) & 0x3fff != 0 {
         return vec![];
     }
     let h = header_len(p);
-    let total = (u16::from_be_bytes([p[2], p[3]]) as usize).min(p.len());
+    let total = total_len(p);
     if total < h + 20 {
         return vec![];
     }
@@ -364,6 +374,31 @@ mod tests {
         let mut no_df = p.clone();
         no_df[6] = 0;
         assert_eq!(split_tcp(&no_df, 586, 536).len(), 2, "split whether or not Don't Fragment is set");
+    }
+
+    /// With BIG TCP the kernel merges segments past 64K, and the length field is 0.
+    #[test]
+    fn a_merged_packet_past_64k_is_split_whole() {
+        let mut tcp = vec![0, 80, 4, 0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0x50, 0x18, 0x40, 0, 0, 0, 0, 0];
+        let data: Vec<u8> = (0..70_000).map(|n| (n % 251) as u8).collect();
+        tcp.extend_from_slice(&data);
+        let mut p = header(&[100, 69, 26, 6], &[198, 18, 0, 24], 6, 0);
+        p[2..4].copy_from_slice(&[0, 0]);
+        p.extend_from_slice(&tcp);
+        assert_eq!(total_len(&p), p.len());
+        let unchanged = p.clone();
+        finish_checksum(&mut p);
+        assert_eq!(p, unchanged, "no checksum covers it whole");
+        let segs = split_tcp(&p, 586, 536);
+        assert_eq!(segs.len(), (70_000 + 535) / 536);
+        let joined: Vec<u8> = segs.iter().flat_map(|s| s[40..].to_vec()).collect();
+        assert_eq!(joined, data);
+        for s in &segs {
+            assert_eq!(total_len(s), s.len());
+            let mut again = s.clone();
+            finish_checksum(&mut again);
+            assert_eq!(&again, s);
+        }
     }
 
     #[test]

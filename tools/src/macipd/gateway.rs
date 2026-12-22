@@ -155,6 +155,9 @@ pub struct Gateway {
     /// the hardware address and ignores client IDs, so DHCP proxy can't work with it
     pub client_ids_ignored: bool,
     pub uplink: Network,
+    /// The uplink's MTU. A packet from it that is longer was merged from several on the
+    /// way here (GRO, GSO).
+    pub mtu: usize,
     pub server: Option<Source>,
     pub manual: Vec<Ip>,
     pub dynamic: Vec<Ip>,
@@ -180,7 +183,7 @@ pub struct Gateway {
 impl Gateway {
     pub fn new() -> Gateway {
         Gateway { ethertalk_networks: None, local_ip: None, local_mac: [0; 6], client_ids_ignored: false, uplink: Network::default(),
-                  server: Some(Source::Dhcp), manual: vec![], dynamic: vec![], pool_leases: HashMap::new(),
+                  mtu: 1500, server: Some(Source::Dhcp), manual: vec![], dynamic: vec![], pool_leases: HashMap::new(),
                   keepalive: 60.0, mss: 536, fin_acks: FinAcks::new(0.005), hosts: HashMap::new(), xo: XoCache::default(), neighbours: HashMap::new(), held: HashMap::new(),
                   finding: HashMap::new(), probing: HashMap::new() }
     }
@@ -473,15 +476,21 @@ impl Gateway {
         let mut packet = packet.to_vec();
         ip::clamp_mss(&mut packet, self.mss);
         let packet = &packet[..];
-        // TCP segments merged on the way here (GRO): split them again into segments
-        // the Mac's TCP takes, rather than fragments it has to put back together
-        // into a segment bigger than it asked for (Mill stalled on those)
+        // TCP segments merged on the way here (GRO, GSO): split them again into
+        // segments the Mac's TCP takes, rather than fragments it has to put back
+        // together into a segment bigger than it asked for (Mill stalled on those)
         let mut pieces = if packet.len() > ddp::MAX_DATA {
             ip::split_tcp(packet, ddp::MAX_DATA, self.mss as usize)
         } else {
             vec![]
         };
         if pieces.is_empty() {
+            if ip::total_len(packet) > self.mtu {
+                // Merged packets of any other kind (UDP) don't say where each one ended,
+                // so they can't be split again. Passing one on whole would hand the Mac
+                // several datagrams as one.
+                return;
+            }
             pieces = ip::fragment(packet, ddp::MAX_DATA);
         }
         if pieces.is_empty() {
