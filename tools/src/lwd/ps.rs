@@ -447,15 +447,20 @@ fn after_exitserver(job: &[u8]) -> Option<&[u8]> {
     Some(&job[from..])
 }
 
-/// The job without its exitserver lines, so it runs as an ordinary job.
+/// The job without its exitserver lines, so it runs as an ordinary job. Each of those
+/// lines goes with its line end, and every other byte stays as the Mac sent it. A
+/// document can carry binary data, such as LaserWriter 8's images, and that data has
+/// CR and LF bytes that aren't line ends.
 pub fn without_exitserver(job: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(job.len());
-    for l in lines(job) {
-        if !exitserver_line(l) {
-            v.extend_from_slice(l);
-            v.push(b'\n');
+    let mut from = 0;
+    for (s, e, next) in spans(job) {
+        if exitserver_line(&job[s..e]) {
+            v.extend_from_slice(&job[from..s]);
+            from = next;
         }
     }
+    v.extend_from_slice(&job[from..]);
     v
 }
 
@@ -735,6 +740,22 @@ serverdict begin exitserver\r";
     fn exitserver_lines_are_dropped() {
         let job = b"%!\n0000000000\nserverdict begin 0 exitserver\n%%EndExitServer\nshowpage\n";
         assert_eq!(without_exitserver(job), b"%!\n0000000000\n%%EndExitServer\nshowpage\n");
+    }
+
+    #[test]
+    fn binary_data_passes_through_unchanged() {
+        // An image's binary data, as LaserWriter 8 sends it, with CR, LF and CR LF bytes
+        // in it that aren't line ends
+        let image = b"%%BeginBinary: 12\rbeginimage\r\x00\r\x7f\n\xff\r\n\x0d\x0a\n\r\x80\r\x01\n%%EndBinary\r";
+        let doc = [b"%!PS-Adobe-3.0\r%%Title: Picture\r\n%%EndComments\n".as_slice(), image, b"showpage\r%%EOF\r"].concat();
+        assert_eq!(without_exitserver(&doc), doc, "a job without exitserver is left alone");
+        // With exitserver, only its line and that line's end go
+        let head = b"%!PS-Adobe-3.0 ExitServer\r%%BeginExitServer: 0000000000\r\n0000000000\r";
+        let tail = [b"%%EndExitServer\r\n".as_slice(), &doc].concat();
+        let job = [head.as_slice(), b"serverdict begin 0 exitserver\r\n", &tail].concat();
+        assert_eq!(without_exitserver(&job), [head.as_slice(), &tail].concat());
+        // A last line with no line end gets none
+        assert_eq!(without_exitserver(b"%!\r\x00\r\nshowpage"), b"%!\r\x00\r\nshowpage");
     }
 
     #[test]
