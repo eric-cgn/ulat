@@ -282,6 +282,18 @@ impl Daemon {
         self.et.as_ref().is_some_and(|n| n.ready()) || self.lt.as_ref().is_some_and(|n| n.ready())
     }
 
+    /// A frame from the uplink's packet socket. Its TCP or UDP checksum is written first
+    /// when the kernel left it for the network card, or says it has already checked
+    /// it: MacTCP checks every checksum, and a stack that trusts the card (Docker
+    /// Desktop's, for one) may pass on packets whose checksum it never filled in.
+    fn received(&mut self, mut r: ulat::sys::Received, now: f64) -> Vec<Act> {
+        if (r.checksum_pending || r.checksum_valid) && r.frame.len() > 14
+            && r.frame[12..14] == ether::ETHERTYPE_IPV4.to_be_bytes() {
+            ip::finish_checksum(&mut r.frame[14..]);
+        }
+        self.uplink_frame(&r.frame, r.outgoing, now)
+    }
+
     /// A frame on the uplink. `outgoing`: this machine's own network stack sent it.
     fn uplink_frame(&mut self, f: &[u8], outgoing: bool, now: f64) -> Vec<Act> {
         let mut outs = vec![];
@@ -295,6 +307,11 @@ impl Daemon {
                 }
             }
             return self.finish(outs);
+        }
+        if fr.src == self.gateway.local_mac {
+            // One of ours come back: a bridge port in hairpin mode (Docker's) returns
+            // what we send, and the copy has been carried already
+            return vec![];
         }
         match fr.kind {
             ether::Kind::Ether2(t, payload) if (t == ether::ETHERTYPE_IPV4 || t == ether::ETHERTYPE_ARP) && self.ready() => {
@@ -557,7 +574,7 @@ pub fn main() {
     let packets = ulat::sys::PacketSocket::open(&uplink)
         .unwrap_or_else(|e| fail(&format!("packet socket on {} (needs CAP_NET_RAW): {}", uplink.name, e)));
     let raw = sys::RawIp::open().unwrap_or_else(|e| fail(&format!("raw IP socket (needs CAP_NET_RAW): {}", e)));
-    let neighbours = sys::Neighbours::open(&uplink).unwrap_or_else(|e| fail(&format!("netlink: {}", e)));
+    let mut neighbours = sys::Neighbours::open(&uplink).unwrap_or_else(|e| fail(&format!("netlink: {}", e)));
     let shared = cfg.ethertalk.as_deref() == Some(cfg.uplink.as_str());
     let et_iface = cfg.ethertalk.as_ref().map(|i| wait(i, false));
     let et_socket = match (&et_iface, shared) {
@@ -575,6 +592,7 @@ pub fn main() {
     let mut gateway = Gateway::new();
     gateway.local_ip = Some(uplink_ip);
     gateway.local_mac = uplink.mac;
+    gateway.mtu = uplink.mtu;
     gateway.uplink = gateway::Network {
         mask: cfg.netmask.or(uplink.netmask).unwrap_or([255, 255, 255, 0]),
         router: cfg.router.or_else(|| uplink.router()),
@@ -643,12 +661,7 @@ pub fn main() {
         if ready[0] {
             loop {
                 match packets.receive() {
-                    Ok(Some(mut r)) => {
-                        if r.checksum_pending && r.frame.len() > 14 && r.frame[12..14] == ether::ETHERTYPE_IPV4.to_be_bytes() {
-                            ip::finish_checksum(&mut r.frame[14..]);
-                        }
-                        todo.extend(d.uplink_frame(&r.frame, r.outgoing, now));
-                    }
+                    Ok(Some(r)) => todo.extend(d.received(r, now)),
                     Ok(None) => break,
                     Err(e) => fail(&format!("reading {}: {}", uplink.name, e)),
                 }

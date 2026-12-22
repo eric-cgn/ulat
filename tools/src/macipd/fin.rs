@@ -65,7 +65,7 @@ fn segment(p: &[u8]) -> Option<Segment> {
         return None;
     }
     let h = ip::header_len(p);
-    let total = (u16::from_be_bytes([p[2], p[3]]) as usize).min(p.len());
+    let total = ip::total_len(p);
     if total < h + 20 {
         return None;
     }
