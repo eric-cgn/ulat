@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "ulat"
-version = "0.2.1"
+version = "0.2.2"
 
 [[package]]
 name = "ulat-tools"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "ulat",
 ]
