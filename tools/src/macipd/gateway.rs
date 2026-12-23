@@ -291,11 +291,14 @@ impl Gateway {
 
     /// Take back the Macs from before a restart, as if each had just sent from its
     /// address. The keepalive drops any that have gone.
+    /// A pool address whose Mac wasn't kept is free again.
     pub fn restore(&mut self, macs: &[(Port, (u16, u8), u8, Ip)], now: f64, rng: &mut Rng, out: &mut Vec<Out>) {
         for &(port, (net, node), socket, a) in macs {
             let key = self.host(port, net, node, socket, now);
             self.adopt(key, a, now, rng, out);
         }
+        let hosts = &self.hosts;
+        self.pool_leases.retain(|_, owner| hosts.contains_key(owner));
     }
 
     /// Give a Mac a fixed address, and tell the network and the kernel where it is.
@@ -709,6 +712,7 @@ impl Gateway {
                     out.push(Out::Frame(f));
                 }
             }
+            self.pool_leases.retain(|_, owner| *owner != k);
             ulat::info!("{}.{} didn't answer, forgotten", k.0, k.1);
         }
         for host in self.hosts.values_mut() {
