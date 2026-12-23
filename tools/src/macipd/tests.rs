@@ -361,6 +361,32 @@ fn a_pool_hands_out_addresses_without_dhcp() {
     assert_eq!(d.leases().pool, vec![([10, 0, 0, 20], (LT_NET, MAC_NODE))]);
 }
 
+/// A Mac that restarts usually comes back with another node number, so each one that
+/// goes needs its address back, or a small pool runs out.
+#[test]
+fn a_mac_that_goes_gives_its_pool_address_back() {
+    let mut d = localtalk();
+    d.gateway.server = Some(Source::Pool([10, 0, 0, 20], [10, 0, 0, 20]));
+    d.ltoudp_packet(&direct(&d, atp::DDP_TYPE, &request(1, 9)), 1.0);
+    assert_eq!(d.leases().pool.len(), 1);
+    for t in [61.0, 63.0, 65.0, 67.0, 69.0] {
+        d.tick(t);
+    }
+    assert!(d.gateway.status(69.0).is_empty(), "forgotten");
+    assert!(d.leases().pool.is_empty(), "its address is free");
+}
+
+#[test]
+fn a_pool_address_whose_mac_was_not_kept_is_free_after_a_restart() {
+    let mut d = localtalk();
+    d.gateway.server = Some(Source::Pool([10, 0, 0, 20], [10, 0, 0, 21]));
+    d.gateway.pool_leases.insert([10, 0, 0, 20], (LT_NET, 7));
+    d.gateway.pool_leases.insert([10, 0, 0, 21], (LT_NET, MAC_NODE));
+    let mut out = vec![];
+    d.gateway.restore(&[(gateway::Port::Ltoudp, (LT_NET, MAC_NODE), MAC_SOCKET, [10, 0, 0, 21])], 1.0, &mut d.rng, &mut out);
+    assert_eq!(d.leases().pool, vec![([10, 0, 0, 21], (LT_NET, MAC_NODE))]);
+}
+
 #[test]
 fn without_a_server_section_the_mac_is_told_no() {
     let mut d = localtalk();

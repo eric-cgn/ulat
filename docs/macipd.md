@@ -33,7 +33,8 @@ and the uplink. Because everything goes out under ulat-macipd's own MAC, the upl
 be Wi-Fi as well as Ethernet.
 
 A Mac quiet for `keepalive` seconds (60 by default) is pinged. If it doesn't answer
-three pings, ulat-macipd drops it and releases its DHCP lease.
+three pings, ulat-macipd drops it and releases its DHCP lease. A Mac that had an address
+from the pool gives it back, so the next Mac can have it.
 
 The Macs can also reach the machine ulat-macipd runs on. Packets for its own address are
 handed to its network stack directly, and ulat-macipd adds a neighbour (ARP) entry for each
