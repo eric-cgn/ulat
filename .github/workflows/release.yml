@@ -1,0 +1,129 @@
+# Every push to main. If Cargo.toml names a version with no release yet, this builds and
+# tests ulat on x86_64 and on aarch64, each natively. It tags the commit vX.Y.Z and makes
+# the GitHub release "ulat X.Y.Z" with an archive for each architecture and SHA256SUMS.
+# The release notes are the description of the pull request that was merged. A push that
+# keeps the version does nothing.
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+# One at a time, so two quick landings can't both release the same version
+concurrency: release
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: A new version?
+    runs-on: ubuntu-24.04
+    outputs:
+      new: ${{ steps.version.outputs.new }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - id: version
+        name: A new version?
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          if ! echo "$v" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::Cargo.toml's [workspace.package] has version $v, not a plain version like 0.2.4."; exit 1
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if gh release view "v$v" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "ulat $v is already released"
+            echo "new=no" >> "$GITHUB_OUTPUT"
+          elif gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$v" >/dev/null 2>&1; then
+            echo "::error::The tag v$v exists, but it has no release. Remove the tag or raise the version."; exit 1
+          else
+            echo "new=yes" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Build (${{ matrix.arch }})
+    needs: version
+    if: needs.version.outputs.new == 'yes'
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust, the same version as the Dockerfile's
+        run: |
+          v=$(sed -n 's/^FROM rust:\([0-9.]*\)-.*/\1/p' Dockerfile)
+          [ -n "$v" ] || { echo "::error::The Dockerfile's FROM rust: line has no version"; exit 1; }
+          target="$ARCH-unknown-linux-musl"
+          rustup toolchain install "$v" --profile minimal --target "$target"
+          { echo "RUSTUP_TOOLCHAIN=$v"; echo "TARGET=$target"; } >> "$GITHUB_ENV"
+      - name: Test
+        run: cargo test --release --locked --target "$TARGET"
+      - name: Build
+        run: cargo build --release --locked --target "$TARGET" --bins
+      - name: Archive
+        run: |
+          d="ulat-$VERSION-$ARCH-linux"
+          mkdir "$d"
+          for b in ulat-afpd ulat-lwd ulat-macipd; do
+            install -m 755 "target/$TARGET/release/$b" "$d/"
+          done
+          install -m 644 README.md LICENSE "$d/"
+          tar --owner=0 --group=0 --numeric-owner -czf "$d.tar.gz" "$d"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ulat-${{ matrix.arch }}
+          path: ulat-${{ needs.version.outputs.version }}-${{ matrix.arch }}-linux.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Release
+    needs: [version, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: read
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: ulat-*
+          path: dist
+          merge-multiple: true
+      - name: SHA256SUMS
+        working-directory: dist
+        run: sha256sum ulat-*.tar.gz > SHA256SUMS
+      - name: Release notes from the pull request
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" \
+            --jq 'map(select(.base.ref == "main" and .merged_at != null)) | .[0].body // ""' > body.md
+          if ! grep -q '[^[:space:]]' body.md; then
+            echo "::error::The pull request that made this commit has no description, and the description is the release notes."; exit 1
+          fi
+          {
+            echo "**What's new**"
+            echo
+            cat body.md
+            echo
+            echo "Each archive holds \`ulat-afpd\`, \`ulat-lwd\` and \`ulat-macipd\` as static Linux binaries, with the README and LICENSE. Both architectures were built from the same commit and passed all tests, each on its own architecture. SHA256SUMS lists the archives' checksums."
+          } > notes.md
+      - name: Release
+        run: |
+          gh release create "v$VERSION" dist/ulat-*.tar.gz dist/SHA256SUMS -R "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "ulat $VERSION" --notes-file notes.md

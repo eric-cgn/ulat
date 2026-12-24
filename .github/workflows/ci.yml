@@ -1,0 +1,111 @@
+# Every pull request and every push to main or dev. The tests run on x86_64 and on
+# aarch64, each natively, with the musl targets the Dockerfile and the releases use. The
+# Docker images build, Clippy looks at the code, and cargo-deny checks Cargo.lock against
+# the RustSec advisory database. Nothing is published. Features go into dev, and dev goes
+# into main to make a release.
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  source:
+    name: Into main only from dev
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Into main only from dev
+        if: github.event_name == 'pull_request' && github.base_ref == 'main' && github.head_ref != 'dev'
+        run: |
+          echo "::error::Pull requests into main come from dev. Point this one at dev instead."
+          exit 1
+
+  test:
+    name: Test (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: A plain version in Cargo.toml
+        run: |
+          v=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          if ! echo "$v" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::Cargo.toml's [workspace.package] has version $v. It must be a plain version like 0.2.4."; exit 1
+          fi
+      - name: Rust, the same version as the Dockerfile's
+        run: |
+          v=$(sed -n 's/^FROM rust:\([0-9.]*\)-.*/\1/p' Dockerfile)
+          [ -n "$v" ] || { echo "::error::The Dockerfile's FROM rust: line has no version"; exit 1; }
+          target="$(uname -m)-unknown-linux-musl"
+          rustup toolchain install "$v" --profile minimal --target "$target"
+          { echo "RUSTUP_TOOLCHAIN=$v"; echo "TARGET=$target"; } >> "$GITHUB_ENV"
+      - name: Test
+        run: cargo test --release --locked --target "$TARGET"
+      - name: Build
+        run: cargo build --release --locked --target "$TARGET" --bins
+
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust, the same version as the Dockerfile's
+        run: |
+          v=$(sed -n 's/^FROM rust:\([0-9.]*\)-.*/\1/p' Dockerfile)
+          [ -n "$v" ] || { echo "::error::The Dockerfile's FROM rust: line has no version"; exit 1; }
+          rustup toolchain install "$v" --profile minimal --component clippy
+          echo "RUSTUP_TOOLCHAIN=$v" >> "$GITHUB_ENV"
+      # Clippy reports its warnings here without failing. The code has warnings from before
+      # this check, and -D warnings can be added once they are fixed.
+      - name: Clippy
+        run: cargo clippy --locked --all-targets
+
+  docker:
+    name: Docker images
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      # The three images share the build stage, so the tests in it run once
+      - name: Build
+        run: |
+          for t in ulat-afpd ulat-macipd ulat-lwd; do
+            docker build --target "$t" -t "$t" .
+          done
+
+  advisories:
+    name: Advisories
+    runs-on: ubuntu-24.04
+    env:
+      DENY_VERSION: 0.22.3
+      DENY_SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: cargo-deny
+        run: |
+          f="cargo-deny-$DENY_VERSION-x86_64-unknown-linux-musl"
+          curl --proto '=https' --tlsv1.2 -sSfLO "https://github.com/EmbarkStudios/cargo-deny/releases/download/$DENY_VERSION/$f.tar.gz"
+          echo "$DENY_SHA256  $f.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/deny"
+          tar -xzf "$f.tar.gz" -C "$RUNNER_TEMP/deny" --strip-components=1 "$f/cargo-deny"
+          rm "$f.tar.gz"
+      - name: Check Cargo.lock against the RustSec advisories
+        run: '"$RUNNER_TEMP/deny/cargo-deny" check advisories'
