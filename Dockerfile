@@ -55,7 +55,7 @@ ENTRYPOINT ["/ulat-macipd"]
 
 # A LaserWriter that makes PDFs, with Ghostscript. EtherTalk needs CAP_NET_RAW.
 # Ghostscript runs as the same user ([ghostscript] user stays unset in here).
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS ulat-lwd
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS ulat-lwd
 RUN apt-get -o Acquire::Retries=3 update \
  && apt-get -o Acquire::Retries=3 install -y --no-install-recommends ghostscript fonts-urw-base35 tzdata \
  && rm -rf /var/lib/apt/lists/* \
