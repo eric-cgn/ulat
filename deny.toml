@@ -1,0 +1,8 @@
+# cargo-deny checks Cargo.lock against the RustSec advisory database. CI runs
+# `cargo deny check advisories`, and any advisory for a crate in the lock file fails it,
+# whether the crate has a vulnerability, is unsound, is unmaintained or was yanked.
+[advisories]
+version = 2
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
